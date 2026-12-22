@@ -25,6 +25,8 @@ const props = defineProps<{
   hasMore: boolean;
   profileId: string;
   bucket: string;
+  error: string;
+  dimmed: string[];
 }>();
 
 const emit = defineEmits<{
@@ -33,6 +35,7 @@ const emit = defineEmits<{
   menu: [row: Row | null, x: number, y: number];
   sort: [key: SortKey];
   more: [];
+  retry: [];
 }>();
 
 // ---------- columns (§4) ----------
@@ -294,7 +297,7 @@ watch(
         v-for="item in windowRows"
         :key="item.row.key"
         class="row"
-        :class="{ sel: selected.includes(item.row.key), cur: item.index === cursor }"
+        :class="{ sel: selected.includes(item.row.key), cur: item.index === cursor, dim: dimmed.includes(item.row.key) }"
         :style="{ height: ROW_HEIGHT + 'px', gridTemplateColumns: gridTemplate }"
         @click="emit('select', item.row, $event)"
         @dblclick="emit('open', item.row)"
@@ -322,6 +325,11 @@ watch(
       <div :style="{ height: padBottom + 'px' }"></div>
 
       <p v-if="loading" class="note">Loading…</p>
+      <div v-else-if="error" class="note">
+        <p>This folder could not be loaded. Your files are not affected.</p>
+        <p class="why">{{ error }}</p>
+        <button type="button" @click="emit('retry')">Try again</button>
+      </div>
       <p v-else-if="!rows.length" class="note">No items to show.</p>
     </div>
 
@@ -337,6 +345,21 @@ watch(
 </template>
 
 <style scoped>
+.dim {
+  opacity: 0.5;
+}
+.why {
+  color: var(--color-danger);
+  overflow-wrap: anywhere;
+}
+.note button {
+  padding: 5px 12px;
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-s);
+  background: var(--color-raised);
+  color: var(--color-text);
+  cursor: pointer;
+}
 .wrap {
   position: relative;
   display: flex;

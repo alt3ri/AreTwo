@@ -103,7 +103,12 @@ async function copyText() {
   }
 }
 
+// Ignores late answers for a file that is no longer selected.
+let loadSeq = 0;
+
 async function load() {
+  const seq = ++loadSeq;
+  loading.value = false;
   info.value = null;
   raw.value = "";
   pretty.value = false;
@@ -122,22 +127,27 @@ async function load() {
       request(profileId, bucket, target.prefix);
       return;
     }
-    info.value = await api.headObject(profileId, bucket, target.key);
+    const found = await api.headObject(profileId, bucket, target.key);
+    if (seq !== loadSeq) return;
+    info.value = found;
     if (kind.value === "text") {
       const preview = await api.readText(profileId, bucket, target.key);
+      if (seq !== loadSeq) return;
       raw.value = preview.text;
       truncated.value = preview.truncated;
-      const type = info.value.contentType ?? "";
+      const type = found.contentType ?? "";
       const looksJson =
         type.includes("json") || /\.(json|jsonc|json5|webmanifest|ipynb)$/i.test(target.name);
       if (looksJson) pretty.value = true;
     } else if (kind.value === "image") {
-      image.value = await api.readImage(profileId, bucket, target.key);
+      const picture = await api.readImage(profileId, bucket, target.key);
+      if (seq !== loadSeq) return;
+      image.value = picture;
     }
   } catch (e) {
-    error.value = String(e);
+    if (seq === loadSeq) error.value = String(e);
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
 }
 
@@ -179,7 +189,7 @@ defineExpose({ load });
 
     <p v-if="!row" class="hint">Select a file or folder to preview it.</p>
     <p v-else-if="loading" class="hint">Loading…</p>
-    <p v-else-if="error" class="hint err">{{ error }}</p>
+    <p v-else-if="error" class="hint err">{{ error }} <button type="button" class="act" @click="load">Try again</button></p>
     <p v-else-if="stats?.state === 'error'" class="hint err">{{ stats.error }}</p>
 
     <div v-else class="body">
@@ -195,7 +205,7 @@ defineExpose({ load });
 
       <!-- image -->
       <div v-else-if="image" class="shot" :class="{ fit }">
-        <img :src="image" alt="" />
+        <img :src="image" alt="" @error="error = 'This image is damaged or in a format that cannot be shown.'" />
         <button type="button" class="icon overlay" :class="{ on: fit }" @click="fit = !fit">
           {{ fit ? "Fit" : "100%" }}
         </button>

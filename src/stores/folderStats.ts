@@ -39,7 +39,8 @@ function fresh(entry: StatsEntry | undefined): boolean {
 }
 
 async function run(k: string) {
-  const [profileId, bucket, prefix] = k.split("|");
+  const [profileId, bucket, ...rest] = k.split("|");
+  const prefix = rest.join("|");
   running++;
   try {
     const stats = await api.folderStats(profileId, bucket, prefix);
@@ -100,6 +101,16 @@ export function refresh(profileId: string, bucket: string, prefix: string) {
   if (!profileId || !bucket) return;
   delete cache[keyOf(profileId, bucket, prefix)];
   request(profileId, bucket, prefix);
+}
+
+// Clears cached stats for a folder, its parents and its sub-folders.
+export function forgetAround(profileId: string, bucket: string, key: string) {
+  const start = `${profileId}|${bucket}|`;
+  const full = start + key;
+  for (const k of Object.keys(cache)) {
+    if (cache[k].state === "loading" || !k.startsWith(start)) continue;
+    if (full.startsWith(k) || k.startsWith(full)) delete cache[k];
+  }
 }
 
 export function forgetProfile(profileId: string) {

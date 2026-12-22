@@ -3,6 +3,7 @@
 // states: default · hover · focus-visible · active · disabled · loading · error · success
 import { computed, nextTick, reactive, ref } from "vue";
 import * as api from "../api";
+import { normalizeBase } from "../rows";
 import type { Profile } from "../types";
 
 const { profiles } = defineProps<{ profiles: Profile[] }>();
@@ -26,6 +27,7 @@ const draft = reactive({
   accessKeyId: "",
   endpoint: "",
   defaultBucket: "",
+  publicBaseUrl: "",
   readOnly: false,
 });
 
@@ -59,6 +61,7 @@ function clear() {
   draft.accessKeyId = "";
   draft.endpoint = "";
   draft.defaultBucket = "";
+  draft.publicBaseUrl = "";
   draft.readOnly = false;
 }
 
@@ -86,6 +89,7 @@ function edit(profile: Profile) {
   draft.accessKeyId = profile.accessKeyId;
   draft.endpoint = profile.endpoint ?? "";
   draft.defaultBucket = profile.defaultBucket ?? "";
+  draft.publicBaseUrl = profile.publicBaseUrl ?? "";
   draft.readOnly = profile.readOnly;
 }
 
@@ -107,6 +111,7 @@ async function save() {
     accessKeyId: draft.accessKeyId.trim(),
     endpoint: normalizeEndpoint(draft.endpoint),
     defaultBucket: draft.defaultBucket.trim() || null,
+    publicBaseUrl: normalizeBase(draft.publicBaseUrl),
     readOnly: draft.readOnly,
     createdAt: original.value?.createdAt || new Date().toISOString(),
     lastUsedAt: original.value?.lastUsedAt ?? null,
@@ -277,6 +282,17 @@ defineExpose({ open, close });
           <span>Default bucket</span>
           <input v-model="draft.defaultBucket" placeholder="optional" spellcheck="false" />
         </label>
+
+        <label>
+          <span>CDN address</span>
+          <input
+            v-model="draft.publicBaseUrl"
+            class="mono"
+            placeholder="optional — https://pub-xxxx.r2.dev or https://cdn.yoursite.com"
+            spellcheck="false"
+          />
+        </label>
+        <p class="tip">The bucket's public address, used by "Copy CDN link".</p>
 
         <label class="check">
           <input v-model="draft.readOnly" type="checkbox" />

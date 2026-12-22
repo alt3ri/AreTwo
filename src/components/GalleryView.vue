@@ -3,7 +3,7 @@ import UiIcon from "./UiIcon.vue";
 import FileIcon from "./FileIcon.vue";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { formatBytes, previewKind, typeLabel, type Row } from "../rows";
-import { errorFor, peek, request } from "../stores/thumbs";
+import { errorFor, peek, show } from "../stores/thumbs";
 
 const props = defineProps<{
   rows: Row[];
@@ -12,6 +12,8 @@ const props = defineProps<{
   bucket: string;
   loading: boolean;
   hasMore: boolean;
+  error: string;
+  dimmed: string[];
 }>();
 
 const emit = defineEmits<{
@@ -19,6 +21,7 @@ const emit = defineEmits<{
   open: [row: Row];
   menu: [row: Row | null, x: number, y: number];
   more: [];
+  retry: [];
 }>();
 
 const TILE_W = 168;
@@ -75,19 +78,24 @@ function isImage(row: Row): boolean {
   return row.kind === "file" && previewKind(row.name) === "image";
 }
 
+const targetOf = (row: Row) => ({ key: row.key, etag: row.etag ?? "" });
+
 function thumb(row: Row): string | undefined {
-  return props.bucket ? peek(props.profileId, props.bucket, row.key) : undefined;
+  return props.bucket ? peek(props.profileId, props.bucket, targetOf(row)) : undefined;
 }
 
 function failure(row: Row): string | undefined {
-  return props.bucket ? errorFor(props.profileId, props.bucket, row.key) : undefined;
+  return props.bucket ? errorFor(props.profileId, props.bucket, targetOf(row)) : undefined;
 }
 
 watch(
   tiles,
   (list) => {
-    if (!props.bucket) return;
-    for (const { row } of list) if (isImage(row)) request(props.profileId, props.bucket, row.key);
+    show(
+      props.profileId,
+      props.bucket,
+      list.filter(({ row }) => isImage(row)).map(({ row }) => targetOf(row)),
+    );
   },
   { immediate: true },
 );
@@ -114,7 +122,7 @@ onUnmounted(() => observer?.disconnect());
         :key="tile.row.key"
         type="button"
         class="tile"
-        :class="{ sel: selected.includes(tile.row.key) }"
+        :class="{ sel: selected.includes(tile.row.key), dim: dimmed.includes(tile.row.key) }"
         :title="`${tile.row.name} — ${typeLabel(tile.row.name, tile.row.kind)}`"
         @click="emit('select', tile.row, $event)"
         @dblclick="emit('open', tile.row)"
@@ -122,7 +130,7 @@ onUnmounted(() => observer?.disconnect());
       >
         <span class="art">
           <img v-if="thumb(tile.row)" :src="thumb(tile.row)" alt="" loading="lazy" />
-          <span v-else-if="failure(tile.row)" class="ph warn">no preview</span>
+          <span v-else-if="failure(tile.row)" class="ph warn" :title="failure(tile.row)">no preview</span>
           <span v-else-if="isImage(tile.row)" class="ph">…</span>
           <UiIcon v-else-if="tile.row.kind === 'folder'" class="file-glyph folder" :name="tile.row.bucketName ? 'bucket' : 'folder'" />
           <FileIcon v-else class="file-glyph" :name="tile.row.name" />
@@ -135,11 +143,31 @@ onUnmounted(() => observer?.disconnect());
     </div>
     <div :style="{ height: padBottom + 'px' }"></div>
     <p v-if="loading" class="note">Loading…</p>
+    <div v-else-if="error" class="note">
+      <p>This folder could not be loaded. Your files are not affected.</p>
+      <p class="why">{{ error }}</p>
+      <button type="button" @click="emit('retry')">Try again</button>
+    </div>
     <p v-else-if="!rows.length" class="note">No items to show.</p>
   </div>
 </template>
 
 <style scoped>
+.dim {
+  opacity: 0.5;
+}
+.why {
+  color: var(--color-danger);
+  overflow-wrap: anywhere;
+}
+.note button {
+  padding: 5px 12px;
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-s);
+  background: var(--color-raised);
+  color: var(--color-text);
+  cursor: pointer;
+}
 .gallery {
   flex: 1;
   min-height: 0;

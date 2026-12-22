@@ -7,6 +7,8 @@ export interface Profile {
   accessKeyId: string;
   endpoint?: string | null;
   defaultBucket?: string | null;
+  /** Public delivery base, e.g. https://pub-xxxx.r2.dev or https://cdn.example.com */
+  publicBaseUrl?: string | null;
   readOnly: boolean;
   createdAt: string;
   lastUsedAt?: string | null;
@@ -63,6 +65,45 @@ export interface SearchResult {
   files: ObjectEntry[];
   truncated: boolean;
   scanned: number;
+}
+
+export type UploadOutcome = "uploaded" | "skipped" | "conflict";
+
+// A folder in a bucket of one connection.
+export interface Place {
+  profileId: string;
+  bucket: string;
+  prefix: string;
+}
+
+export interface PasteItem {
+  key: string;
+  folder: boolean;
+}
+
+export interface PasteRequest {
+  jobId: string;
+  fromProfile: string;
+  fromBucket: string;
+  items: PasteItem[];
+  toProfile: string;
+  toBucket: string;
+  toPrefix: string;
+  removeSource: boolean;
+  onConflict: "ask" | "skip" | "replace";
+  newName?: string;
+}
+
+export interface PasteReport {
+  needsDecision: boolean;
+  conflicts: number;
+  total: number;
+  copied: number;
+  alreadyThere: number;
+  skipped: number;
+  removed: number;
+  canceled: boolean;
+  failed: { key: string; error: string }[];
 }
 
 export interface TransferProgress {

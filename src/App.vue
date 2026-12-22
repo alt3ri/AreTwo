@@ -3,13 +3,18 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import appIcon from "../src-tauri/icons/32x32.png";
 import { confirm, message, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import * as api from "./api";
-import type { Profile } from "./types";
+import { listen } from "@tauri-apps/api/event";
+import type { PasteItem, PasteReport, PasteRequest, Place, Profile } from "./types";
 import {
   basename,
   bucketRows,
+  cdnUrl,
   filterRows,
   formatBytes,
   joinPrefix,
+  localName,
+  localPaths,
+  normalizeBase,
   pageRows,
   parentPrefix,
   sortRows,
@@ -18,7 +23,8 @@ import {
   type SortKey,
 } from "./rows";
 import { useTransfers } from "./stores/transfers";
-import { refresh as refreshStats, request as requestStats } from "./stores/folderStats";
+import { forgetAround, refresh as refreshStats, request as requestStats } from "./stores/folderStats";
+import { retryFailed as retryThumbs } from "./stores/thumbs";
 import { useUploadDrop } from "./stores/dnd";
 import UiIcon from "./components/UiIcon.vue";
 import ContextMenu from "./components/ContextMenu.vue";
@@ -29,6 +35,7 @@ import ProfilesDialog from "./components/ProfilesDialog.vue";
 import PropertiesDialog from "./components/PropertiesDialog.vue";
 import PresignDialog from "./components/PresignDialog.vue";
 import TransfersPanel from "./components/TransfersPanel.vue";
+import FolderPicker from "./components/FolderPicker.vue";
 
 interface Tab {
   id: string;
@@ -36,7 +43,7 @@ interface Tab {
   bucket: string;
   prefix: string;
   /** Back/forward trail of locations inside this tab. */
-  history: { bucket: string; prefix: string }[];
+  history: Place[];
   historyIndex: number;
   /** Active bucket-wide search (§17); empty when showing a folder listing. */
   search: string;
@@ -52,6 +59,7 @@ interface Tab {
   loading: boolean;
   error: string;
   nextToken: string | null;
+  pages: number;
   folderCount: number;
   fileCount: number;
   totalSize: number;
@@ -60,7 +68,7 @@ interface Tab {
 const profiles = ref<Profile[]>([]);
 const tabs = ref<Tab[]>([]);
 const activeId = ref("");
-const closedTabs: { profileId: string; bucket: string; prefix: string }[] = [];
+const closedTabs: Place[] = [];
 let tabSeq = 0;
 
 const preview = ref<Row | null>(null);
@@ -96,6 +104,23 @@ const filterInput = ref<HTMLInputElement | null>(null);
 const pathInput = ref<HTMLInputElement | null>(null);
 const profilesDialog = ref<{ open: () => void } | null>(null);
 let promptResolve: ((value: string | null) => void) | null = null;
+const folderPicker = ref<{
+  open: (options: { title: string; action: string; start: Place }) => Promise<Place | null>;
+} | null>(null);
+
+// Files that were cut or copied.
+interface Clip {
+  profileId: string;
+  bucket: string;
+  items: PasteItem[];
+  cut: boolean;
+}
+
+const clip = ref<Clip | null>(null);
+// The copy or move that is running now.
+const job = ref<{ id: string; cut: boolean; done: number; total: number } | null>(null);
+let jobSeq = 0;
+const connectionName = (id: string) => profiles.value.find((p) => p.id === id)?.name ?? "";
 
 const transfers = useTransfers();
 const transferBadge = computed(() => transfers.activeCount.value + transfers.queuedCount.value);
@@ -111,6 +136,13 @@ const selectedRows = computed<Row[]>(() => {
   const keys = new Set(tab.selected);
   return viewRows.value.filter((r) => keys.has(r.key));
 });
+const cutKeys = computed(() => {
+  const tab = activeTab.value;
+  const held = clip.value;
+  return held?.cut && tab && held.profileId === tab.profileId && held.bucket === tab.bucket
+    ? held.items.map((i) => i.key)
+    : [];
+});
 const readOnly = computed(
   () => profiles.value.find((p) => p.id === activeTab.value?.profileId)?.readOnly === true,
 );
@@ -122,6 +154,13 @@ const { dragging: uploadDragging, start: startUploadDrop, upload: uploadPaths } 
   const tab = activeTab.value;
   if (!tab || !tab.bucket || readOnly.value) return null;
   return { profileId: tab.profileId, bucket: tab.bucket, prefix: tab.prefix };
+}, (count, renamed) => {
+  transfersOpen.value = true;
+  notice.value = renamed.length
+    ? `${count} files queued into the existing folder ${renamed.slice(0, 2).map((r) => `“${r}”`).join(", ")}`
+    : `${count} files queued`;
+}, (error) => {
+  notice.value = `Upload could not start: ${error}`;
 });
 
 const crumbs = computed(() => {
@@ -172,43 +211,61 @@ const menuItems = computed<MenuItem[]>(() => {
   if (!tab || !open) return [];
   const locked = readOnly.value || !tab.bucket;
 
+  const held = clip.value;
+  const pasteLabel = held
+    ? `${held.cut ? "Move" : "Paste"} ${held.items.length} item${held.items.length === 1 ? "" : "s"} here`
+    : "Paste";
   if (!open.row) {
     return [
       { id: "new-folder", label: "New folder…", disabled: locked },
       { id: "new-file", label: "New file…", disabled: locked },
       { id: "upload", label: "Upload…", disabled: locked },
-      { id: "refresh", label: "Refresh", disabled: false },
+      { id: "paste", label: pasteLabel, hint: "Ctrl+V", disabled: locked || !held, divider: true },
+      { id: "refresh", label: "Refresh", hint: "F5", divider: true },
     ];
   }
 
+  const inBucket = !!tab.bucket;
   const count = selectedRows.value.length;
   if (count > 1) {
+    const files = selectedRows.value.filter((r) => r.kind === "file").length;
     return [
-      { id: "download", label: `Download ${count} files…`, disabled: !tab.bucket },
-      { id: "copy-key", label: `Copy ${count} keys`, disabled: false },
-      { id: "copy-to", label: `Copy ${count} items to…`, disabled: locked },
-      { id: "delete", label: `Delete ${count} items`, danger: true, disabled: locked },
+      { id: "copy-cdn", label: `Copy ${files} CDN link${files === 1 ? "" : "s"}`, hint: "Ctrl+Shift+C", disabled: !inBucket || !files },
+      { id: "download", label: `Download ${count} items…`, disabled: !inBucket },
+      { id: "cut", label: `Cut ${count} items`, hint: "Ctrl+X", disabled: locked, divider: true },
+      { id: "copy", label: `Copy ${count} items`, hint: "Ctrl+C", disabled: !inBucket },
+      { id: "move-to", label: `Move ${count} items to…`, disabled: locked },
+      { id: "copy-to", label: `Copy ${count} items to…`, disabled: !inBucket },
+      { id: "copy-key", label: `Copy ${count} object keys`, divider: true },
+      { id: "delete", label: `Delete ${count} items`, hint: "Del", danger: true, disabled: locked, divider: true },
     ];
   }
 
   const folder = open.row.kind === "folder";
-  const statsItems: MenuItem[] = folder && tab.bucket
+  const statsItems: MenuItem[] = folder && inBucket
     ? [
-        { id: "calc-size", label: "Calculate folder size", disabled: false },
-        { id: "refresh-stats", label: "Refresh folder statistics", disabled: false },
+        { id: "calc-size", label: "Calculate folder size", divider: true },
+        { id: "refresh-stats", label: "Refresh folder statistics" },
       ]
     : [];
   return [
-    { id: "open", label: folder ? "Open" : "Preview" },
+    { id: "open", label: folder ? "Open" : "Preview", hint: "Enter" },
+    ...(folder ? [] : [{ id: "copy-cdn", label: "Copy CDN link", hint: "Ctrl+Shift+C", disabled: !inBucket }]),
+    { id: "download", label: folder ? "Download folder…" : "Download…", disabled: !inBucket },
+    { id: "cut", label: "Cut", hint: "Ctrl+X", disabled: locked, divider: true },
+    { id: "copy", label: "Copy", hint: "Ctrl+C", disabled: !inBucket },
+    ...(folder && inBucket && held
+      ? [{ id: "paste-into", label: pasteLabel.replace("here", "into this folder"), disabled: locked }]
+      : []),
+    { id: "move-to", label: "Move to…", disabled: locked },
+    { id: "copy-to", label: "Copy to…", disabled: !inBucket },
+    { id: "rename", label: "Rename…", hint: "F2", disabled: locked },
+    { id: "copy-key", label: "Copy object key", divider: true },
+    { id: "copy-uri", label: "Copy R2 URI" },
+    ...(folder ? [] : [{ id: "temp-link", label: "Create temporary link…", disabled: !inBucket }]),
     ...statsItems,
-    { id: "download", label: folder ? "Download folder…" : "Download…", disabled: !tab.bucket },
-    { id: "copy-key", label: "Copy object key", disabled: false },
-    { id: "copy-uri", label: "Copy R2 URI", disabled: false },
-    { id: "temp-link", label: "Create temporary link…", disabled: folder || !tab.bucket },
-    { id: "properties", label: "Properties", disabled: false },
-    { id: "copy-to", label: "Copy to…", disabled: locked },
-    { id: "rename", label: "Rename…", disabled: locked },
-    { id: "delete", label: "Delete", danger: true, disabled: locked },
+    { id: "properties", label: "Properties", hint: "Alt+Enter", divider: true },
+    { id: "delete", label: "Delete", hint: "Del", danger: true, disabled: locked },
   ];
 });
 
@@ -220,13 +277,13 @@ async function loadProfiles() {
   }
 }
 
-function newTab(profileId = "", bucket = "", prefix = "") {
+function addTab(profileId = "", bucket = "", prefix = ""): Tab {
   tabs.value.push({
     id: `tab${++tabSeq}`,
     profileId,
     bucket,
     prefix,
-    history: [{ bucket, prefix }],
+    history: [{ profileId, bucket, prefix }],
     historyIndex: 0,
     search: "",
     searchNote: "",
@@ -240,16 +297,70 @@ function newTab(profileId = "", bucket = "", prefix = "") {
     loading: false,
     error: "",
     nextToken: null,
+    pages: 1,
     folderCount: 0,
     fileCount: 0,
     totalSize: 0,
   });
-  show(tabs.value[tabs.value.length - 1]);
+  return tabs.value[tabs.value.length - 1];
+}
+
+function newTab(profileId = "", bucket = "", prefix = "") {
+  show(addTab(profileId, bucket, prefix));
+}
+
+// Shows the connection's tab, or opens a new one.
+function openConnection(profile: Profile) {
+  const open = tabs.value.find((t) => t.profileId === profile.id);
+  if (open) show(open);
+  else newTab(profile.id, profile.defaultBucket ?? "");
+}
+
+interface Session {
+  tabs: Place[];
+  active: number;
+}
+
+// Reopens the last tabs, plus one for every other connection.
+async function restoreTabs() {
+  let saved: Session = { tabs: [], active: 0 };
+  try {
+    const stored = (await api.loadState("session")) as Session | null;
+    if (Array.isArray(stored?.tabs)) saved = stored;
+  } catch {
+    notice.value = "The last open folders could not be restored.";
+  }
+  const wanted = saved.tabs[saved.active];
+  let active: Tab | undefined;
+  for (const place of saved.tabs) {
+    if (!profiles.value.some((p) => p.id === place.profileId)) continue;
+    const tab = addTab(place.profileId, place.bucket, place.prefix);
+    if (place === wanted) active = tab;
+  }
+  for (const profile of profiles.value) {
+    if (!tabs.value.some((t) => t.profileId === profile.id)) addTab(profile.id, profile.defaultBucket ?? "");
+  }
+  if (!tabs.value.length) addTab();
+  show(active ?? tabs.value[0]);
+}
+
+// Updates the tabs after connections are added or removed.
+async function connectionsChanged() {
+  const before = new Set(profiles.value.map((p) => p.id));
+  await loadProfiles();
+  const added = profiles.value.filter((p) => !before.has(p.id));
+  const known = new Set(profiles.value.map((p) => p.id));
+  tabs.value = tabs.value.filter((t) => known.has(t.profileId));
+  for (const profile of added) newTab(profile.id, profile.defaultBucket ?? "");
+  if (added.length) return;
+  if (!tabs.value.length) addTab(profiles.value[0]?.id ?? "", profiles.value[0]?.defaultBucket ?? "");
+  show(activeTab.value ?? tabs.value[0]);
 }
 
 function show(tab: Tab) {
   activeId.value = tab.id;
   preview.value = null;
+  notice.value = "";
   void refresh(tab);
 }
 
@@ -282,42 +393,71 @@ function cycleTab(delta: number) {
   if (next) show(next);
 }
 
-async function refresh(tab: Tab, reset = true) {
-  tab.error = "";
+// Reloads a tab. Quiet mode does not show loading or errors.
+async function refresh(tab: Tab, reset = true, quiet = false) {
+  if (!quiet) tab.error = "";
   if (!tab.profileId) {
     tab.rows = [];
     return;
   }
   const seq = ++tab.seq;
-  tab.loading = true;
+  if (!quiet) tab.loading = true;
+  if (reset) retryThumbs();
   try {
     if (tab.bucket) {
-      const page = await api.listObjects(tab.profileId, tab.bucket, tab.prefix);
-      if (seq !== tab.seq) return; // a newer navigation already answered
-      tab.rows = pageRows(page);
-      tab.nextToken = page.nextToken ?? null;
-      tab.folderCount = page.folderCount;
-      tab.fileCount = page.fileCount;
-      tab.totalSize = page.totalSize;
+      const rows: Row[] = [];
+      const pages = reset ? 1 : tab.pages;
+      let token: string | undefined;
+      let folderCount = 0;
+      let fileCount = 0;
+      let totalSize = 0;
+      let loaded = 0;
+      do {
+        const page = await api.listObjects(tab.profileId, tab.bucket, tab.prefix, token);
+        if (seq !== tab.seq) return;
+        rows.push(...pageRows(page));
+        folderCount += page.folderCount;
+        fileCount += page.fileCount;
+        totalSize += page.totalSize;
+        token = page.nextToken ?? undefined;
+        loaded++;
+      } while (token && loaded < pages);
+      tab.rows = rows;
+      tab.nextToken = token ?? null;
+      tab.pages = loaded;
+      tab.folderCount = folderCount;
+      tab.fileCount = fileCount;
+      tab.totalSize = totalSize;
     } else {
       const buckets = await api.listBuckets(tab.profileId);
       if (seq !== tab.seq) return;
       tab.rows = bucketRows(buckets);
       tab.nextToken = null;
+      tab.pages = 1;
       tab.folderCount = buckets.length;
       tab.fileCount = 0;
       tab.totalSize = 0;
     }
+    tab.error = "";
     if (reset) {
       tab.selected = [];
       tab.cursor = -1;
-      preview.value = null;
+      if (tab.id === activeId.value) preview.value = null;
+    } else {
+      const keys = new Set(tab.rows.map((r) => r.key));
+      tab.selected = tab.selected.filter((k) => keys.has(k));
+      if (tab.cursor >= tab.rows.length) tab.cursor = -1;
+      if (tab.id === activeId.value && preview.value && !keys.has(preview.value.key)) preview.value = null;
     }
   } catch (e) {
+    if (seq !== tab.seq || quiet) return;
     tab.error = String(e);
     tab.rows = [];
     tab.selected = [];
     tab.nextToken = null;
+    tab.folderCount = 0;
+    tab.fileCount = 0;
+    tab.totalSize = 0;
   } finally {
     if (seq === tab.seq) tab.loading = false;
   }
@@ -332,14 +472,35 @@ async function more(tab: Tab) {
     if (seq !== tab.seq) return;
     tab.rows.push(...pageRows(page));
     tab.nextToken = page.nextToken ?? null;
+    tab.pages++;
     tab.folderCount += page.folderCount;
     tab.fileCount += page.fileCount;
     tab.totalSize += page.totalSize;
   } catch (e) {
-    tab.error = String(e);
+    if (seq === tab.seq) notice.value = `Could not load more items: ${String(e)}`;
   } finally {
-    tab.loading = false;
+    if (seq === tab.seq) tab.loading = false;
   }
+}
+
+// Loads the remaining pages of a folder.
+async function loadAll(tab: Tab): Promise<boolean> {
+  const seq = tab.seq;
+  while (tab.nextToken && seq === tab.seq) {
+    const before = tab.nextToken;
+    if (tab.loading) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      continue;
+    }
+    await more(tab);
+    if (tab.nextToken === before) return false;
+  }
+  return seq === tab.seq;
+}
+
+async function selectAll(tab: Tab) {
+  if (!(await loadAll(tab)) || tab.id !== activeId.value) return;
+  tab.selected = viewRows.value.map((r) => r.key);
 }
 
 /** Whole-bucket search (§17). Lists server-side; no local index yet. */
@@ -347,10 +508,12 @@ async function runSearch() {
   const tab = activeTab.value;
   const query = searchDraft.value.trim();
   if (!tab || !tab.bucket || !query) return;
+  const seq = ++tab.seq;
   tab.error = "";
   tab.loading = true;
   try {
     const found = await api.searchObjects(tab.profileId, tab.bucket, "", query, 500);
+    if (seq !== tab.seq) return;
     tab.search = query;
     tab.searchNote = found.truncated
       ? `${found.files.length} shown (scan stopped early)`
@@ -372,9 +535,9 @@ async function runSearch() {
     tab.cursor = -1;
     preview.value = null;
   } catch (e) {
-    tab.error = String(e);
+    if (seq === tab.seq) tab.error = String(e);
   } finally {
-    tab.loading = false;
+    if (seq === tab.seq) tab.loading = false;
   }
 }
 
@@ -394,9 +557,10 @@ function navigate(tab: Tab, bucket: string, prefix: string, push = true) {
   tab.search = "";
   tab.searchNote = "";
   preview.value = null;
+  notice.value = "";
   if (push) {
     tab.history.splice(tab.historyIndex + 1);
-    tab.history.push({ bucket, prefix });
+    tab.history.push({ profileId: tab.profileId, bucket, prefix });
     tab.historyIndex = tab.history.length - 1;
   }
   void refresh(tab);
@@ -406,6 +570,7 @@ function walk(tab: Tab, delta: number) {
   const next = tab.historyIndex + delta;
   if (next < 0 || next >= tab.history.length) return;
   tab.historyIndex = next;
+  tab.profileId = tab.history[next].profileId;
   navigate(tab, tab.history[next].bucket, tab.history[next].prefix, false);
 }
 
@@ -552,10 +717,15 @@ async function upload() {
     title: `Upload to ${tab.bucket}/${tab.prefix}`,
   });
   if (!picked) return;
-  for (const path of Array.isArray(picked) ? picked : [picked]) {
-    transfers.upload(tab.profileId, tab.bucket, joinPrefix(tab.prefix, basename(path)), path);
+  await queueUpload(Array.isArray(picked) ? picked : [picked]);
+}
+
+async function queueUpload(paths: string[]) {
+  try {
+    await uploadPaths(paths);
+  } catch (e) {
+    notice.value = `Upload could not start: ${String(e)}`;
   }
-  transfersOpen.value = true;
 }
 
 /** Spec §12 "Upload folder": the picked tree keeps its folder name as a key prefix. */
@@ -568,57 +738,52 @@ async function uploadFolder() {
     title: `Upload folders to ${tab.bucket}/${tab.prefix}`,
   });
   if (!picked) return;
-  try {
-    await uploadPaths(Array.isArray(picked) ? picked : [picked]);
-  } catch (e) {
-    tab.error = String(e);
-  }
-  transfersOpen.value = true;
+  await queueUpload(Array.isArray(picked) ? picked : [picked]);
 }
 
+// Downloads files and whole folders.
 async function download(targets: Row[]) {
   const tab = activeTab.value;
-  if (!tab || !tab.bucket) return;
-  const files = targets.filter((r) => r.kind === "file");
-  if (!files.length) return;
-  if (files.length === 1) {
-    const dest = await saveDialog({ defaultPath: files[0].name });
-    if (dest) transfers.download(tab.profileId, tab.bucket, files[0].key, dest);
-  } else {
-    const dir = await openDialog({ directory: true, title: `Download ${files.length} files into…` });
-    if (!dir || Array.isArray(dir)) return;
-    for (const file of files) {
-      transfers.download(tab.profileId, tab.bucket, file.key, joinPath(dir, file.name));
-    }
+  if (!tab || !tab.bucket || !targets.length) return;
+  const { profileId, bucket } = tab;
+  const [only] = targets;
+  if (targets.length === 1 && only.kind === "file") {
+    const dest = await saveDialog({ defaultPath: localName(only.name) });
+    if (!dest) return;
+    transfers.download(profileId, bucket, only.key, dest);
+    transfersOpen.value = true;
+    return;
   }
+
+  const what = targets.length === 1 ? `“${only.name}”` : `${targets.length} items`;
+  const dir = await openDialog({ directory: true, title: `Download ${what} into…` });
+  if (!dir || Array.isArray(dir)) return;
+  const found: { key: string; path: string }[] = [];
+  notice.value = `Reading ${what}…`;
+  try {
+    for (const row of targets) {
+      if (row.kind === "file") {
+        found.push({ key: row.key, path: row.name });
+        continue;
+      }
+      for (const key of await api.listTree(profileId, bucket, row.key)) {
+        found.push({ key, path: `${row.name}/${key.slice(row.key.length)}` });
+      }
+    }
+  } catch (e) {
+    notice.value = `Download could not start: ${String(e)}`;
+    return;
+  }
+  notice.value = found.length ? "" : `${what} has no files to download`;
+  if (!found.length) return;
+  const paths = localPaths(found.map((f) => f.path));
+  found.forEach((f, i) => transfers.download(profileId, bucket, f.key, joinPath(dir, paths[i])));
   transfersOpen.value = true;
 }
 
 function joinPath(dir: string, rest: string): string {
   const sep = dir.includes("\\") ? "\\" : "/";
   return `${dir.replace(/[\\/]+$/, "")}${sep}${rest.split("/").join(sep)}`;
-}
-
-/** §12: download a whole prefix, keeping its sub-folder structure. */
-async function downloadFolder(row: Row) {
-  const tab = activeTab.value;
-  if (!tab || !tab.bucket) return;
-  const dir = await openDialog({ directory: true, title: `Download “${row.name}” into…` });
-  if (!dir || Array.isArray(dir)) return;
-  let token: string | undefined;
-  let count = 0;
-  do {
-    const page = await api.listObjects(tab.profileId, tab.bucket, row.prefix, token);
-    for (const file of page.files) {
-      const rel = file.key.slice(row.prefix.length);
-      transfers.download(tab.profileId, tab.bucket, file.key, joinPath(dir, rel));
-      count++;
-    }
-    token = page.nextToken ?? undefined;
-    // ponytail: one page-burst per click, no resumable job; switch to a Rust-side
-    // listing pump if people queue 100k-file prefixes.
-  } while (token && count < 5000);
-  transfersOpen.value = true;
 }
 
 async function copyText(value: string, what: string) {
@@ -628,6 +793,31 @@ async function copyText(value: string, what: string) {
   } catch (e) {
     notice.value = `clipboard refused: ${String(e)}`;
   }
+}
+
+// Copies public links. Asks for the CDN address the first time.
+async function copyCdn(targets: Row[]) {
+  const files = targets.filter((r) => r.kind === "file");
+  const profile = profiles.value.find((p) => p.id === activeTab.value?.profileId);
+  if (!files.length || !profile || !activeTab.value?.bucket) return;
+  let base = normalizeBase(profile.publicBaseUrl ?? "");
+  if (!base) {
+    const typed = await askText(`CDN address for ${profile.name} (saved for next time)`, "https://");
+    base = normalizeBase(typed ?? "");
+    if (!base || /^https?:\/*$/i.test(base)) return;
+    try {
+      await api.saveProfile({ ...profile, publicBaseUrl: base });
+      await loadProfiles();
+    } catch (e) {
+      notice.value = String(e);
+      return;
+    }
+  }
+  const link = base;
+  await copyText(
+    files.map((r) => cdnUrl(link, r.key)).join("\r\n"),
+    files.length > 1 ? `${files.length} CDN links` : "CDN link",
+  );
 }
 
 function r2Uri(row: Row): string {
@@ -648,7 +838,10 @@ async function remove(targets: Row[]) {
   if (!ok) return;
   await guard(tab, async () => {
     if (files.length) await api.deleteObjects(tab.profileId, tab.bucket, files.map((f) => f.key));
-    for (const folder of folders) await api.deletePrefix(tab.profileId, tab.bucket, folder.prefix);
+    for (const folder of folders) {
+      await api.deletePrefix(tab.profileId, tab.bucket, folder.prefix);
+      forgetAround(tab.profileId, tab.bucket, folder.prefix);
+    }
   });
 }
 
@@ -658,52 +851,151 @@ async function rename(targets: Row[]) {
   if (!tab || !tab.bucket || !row) return;
   const next = await askText(`Rename “${row.name}” to`, row.name);
   if (!next || next === row.name) return;
-  const to = joinPrefix(parentPrefix(row.key), next);
-  await guard(tab, async () => {
-    if (row.kind === "file") {
-      await api.copyObject(tab.profileId, tab.bucket, row.key, to, false);
+  const parent = parentPrefix(row.key);
+  if (row.kind === "file") {
+    await guard(tab, async () => {
+      await api.copyObject(tab.profileId, tab.bucket, row.key, joinPrefix(parent, next), false);
       await api.deleteObjects(tab.profileId, tab.bucket, [row.key]);
-    } else {
-      await api.copyPrefix(tab.profileId, tab.bucket, row.prefix, to.endsWith("/") ? to : `${to}/`, false);
-      await api.deletePrefix(tab.profileId, tab.bucket, row.prefix);
-    }
-  });
+    });
+    return;
+  }
+  const name = next.replace(/^\/+|\/+$/g, "");
+  if (!name || name === row.name) return;
+  if (tab.rows.some((r) => r.kind === "folder" && r.name === name)) {
+    const merge = await confirm(
+      `A folder named “${name}” already exists here. Move everything from “${row.name}” into it?`,
+      { title: "Rename", kind: "warning" },
+    );
+    if (!merge) return;
+  }
+  const source: Clip = {
+    profileId: tab.profileId,
+    bucket: tab.bucket,
+    items: [{ key: row.prefix, folder: true }],
+    cut: true,
+  };
+  await carry(source, { profileId: tab.profileId, bucket: tab.bucket, prefix: parent }, name);
 }
 
-async function copyTo(targets: Row[]) {
+function clipOf(targets: Row[], cut: boolean): Clip | null {
   const tab = activeTab.value;
-  const first = targets[0];
-  if (!tab || !tab.bucket || !first) return;
-  const many = targets.length > 1;
-  const dest = await askText(
-    many ? "Copy into prefix" : "Copy to (full key or prefix)",
-    many ? tab.prefix : first.key,
-  );
-  if (!dest) return;
-  const base = many && !dest.endsWith("/") ? `${dest}/` : dest;
-  await guard(tab, async () => {
-    for (const row of targets) {
-      if (row.kind === "file") {
-        await api.copyObject(tab.profileId, tab.bucket, row.key, many ? joinPrefix(base, row.name) : base, false);
-      } else {
-        await api.copyPrefix(
-          tab.profileId,
-          tab.bucket,
-          row.prefix,
-          many ? `${joinPrefix(base, row.name)}/` : base,
-          false,
-        );
-      }
-    }
+  if (!tab?.bucket || !targets.length) return null;
+  return {
+    profileId: tab.profileId,
+    bucket: tab.bucket,
+    items: targets.map((r) => ({ key: r.key, folder: r.kind === "folder" })),
+    cut,
+  };
+}
+
+// Cut or copy: remembers the files until they are pasted.
+function hold(targets: Row[], cut: boolean) {
+  if (cut && readOnly.value) return;
+  const next = clipOf(targets, cut);
+  if (!next) return;
+  clip.value = next;
+  const count = `${next.items.length} item${next.items.length === 1 ? "" : "s"}`;
+  notice.value = `${count} ${cut ? "cut" : "copied"}. Open a folder and press Ctrl+V to ${cut ? "move" : "paste"}.`;
+}
+
+function pasteInto(prefix?: string) {
+  const tab = activeTab.value;
+  if (!clip.value || !tab?.bucket || readOnly.value) return;
+  void carry(clip.value, { profileId: tab.profileId, bucket: tab.bucket, prefix: prefix ?? tab.prefix });
+}
+
+// Move to / Copy to: lets the user pick a folder.
+async function sendTo(targets: Row[], cut: boolean) {
+  const tab = activeTab.value;
+  const source = clipOf(targets, cut);
+  if (!tab || !source) return;
+  const what = targets.length === 1 ? `“${targets[0].name}”` : `${targets.length} items`;
+  const place = await folderPicker.value?.open({
+    title: `${cut ? "Move" : "Copy"} ${what} to`,
+    action: cut ? "Move here" : "Copy here",
+    start: { profileId: tab.profileId, bucket: tab.bucket, prefix: tab.prefix },
   });
+  if (place) await carry(source, place);
+}
+
+// Runs a copy, move or folder rename.
+async function carry(source: Clip, place: Place, newName?: string) {
+  if (job.value) {
+    notice.value = "Another copy or move is still running.";
+    return;
+  }
+  const verb = newName ? "Rename" : source.cut ? "Move" : "Copy";
+  const request: PasteRequest = {
+    jobId: `paste${++jobSeq}-${Date.now()}`,
+    fromProfile: source.profileId,
+    fromBucket: source.bucket,
+    items: source.items,
+    toProfile: place.profileId,
+    toBucket: place.bucket,
+    toPrefix: place.prefix,
+    removeSource: source.cut,
+    onConflict: "ask",
+    newName,
+  };
+  job.value = { id: request.jobId, cut: source.cut, done: 0, total: 0 };
+  notice.value = "";
+  try {
+    let report = await api.pasteObjects(request);
+    if (report.needsDecision) {
+      const answer = await message(
+        `${report.conflicts} of ${report.total} files already exist in that folder with different content.`,
+        {
+          title: verb,
+          kind: "warning",
+          buttons: { yes: "Replace them", no: "Skip them", cancel: "Cancel" },
+        },
+      );
+      const choice = answer === "Replace them" ? "replace" : answer === "Skip them" ? "skip" : null;
+      if (!choice) {
+        notice.value = `${verb} canceled`;
+        return;
+      }
+      report = await api.pasteObjects({ ...request, onConflict: choice });
+    }
+    if (source.cut && clip.value === source && !report.failed.length && !report.canceled) clip.value = null;
+    notice.value = summary(report, source.cut);
+    if (report.failed.length) {
+      const shown = report.failed.slice(0, 5).map((f) => `${f.key}: ${f.error}`).join("\n");
+      await message(`${report.failed.length} could not be ${source.cut ? "moved" : "copied"}:\n\n${shown}`, {
+        title: verb,
+        kind: "error",
+      });
+    }
+  } catch (e) {
+    notice.value = String(e);
+    await message(String(e), { title: verb, kind: "error" });
+  } finally {
+    job.value = null;
+    forgetAround(place.profileId, place.bucket, place.prefix);
+    for (const item of source.items) forgetAround(source.profileId, source.bucket, item.key);
+    const tab = activeTab.value;
+    if (tab && !tab.search) void refresh(tab, false);
+  }
+}
+
+// Short result text for the status bar.
+function summary(report: PasteReport, cut: boolean): string {
+  if (!report.total) return "Nothing to do: the items are already in that folder.";
+  const parts = [`${cut ? report.removed : report.copied} ${cut ? "moved" : "copied"}`];
+  if (!cut && report.alreadyThere) parts.push(`${report.alreadyThere} already there`);
+  if (report.skipped) parts.push(`${report.skipped} skipped`);
+  if (report.failed.length) parts.push(`${report.failed.length} failed`);
+  if (report.canceled) parts.push("stopped");
+  return parts.join(" · ");
 }
 
 function openMenu(row: Row | null, x: number, y: number) {
-  menu.value = {
-    row,
-    x: Math.min(x, window.innerWidth - 220),
-    y: Math.min(y, window.innerHeight - 240),
-  };
+  const tab = activeTab.value;
+  if (tab && row && !tab.selected.includes(row.key)) {
+    tab.selected = [row.key];
+    tab.cursor = viewRows.value.findIndex((r) => r.key === row.key);
+  }
+  menu.value = { row, x, y };
 }
 
 function pickMenu(item: MenuItem) {
@@ -733,12 +1025,9 @@ function pickMenu(item: MenuItem) {
     case "upload":
       void upload();
       break;
-    case "download": {
-      const folder = targets.find((r) => r.kind === "folder");
-      if (folder) void downloadFolder(folder);
-      else void download(targets);
+    case "download":
+      void download(targets);
       break;
-    }
     case "copy-key":
       void copyText(
         targets.map((r) => r.key).join("\r\n"),
@@ -747,6 +1036,24 @@ function pickMenu(item: MenuItem) {
       break;
     case "copy-uri":
       if (targets[0]) void copyText(r2Uri(targets[0]), "R2 URI");
+      break;
+    case "copy-cdn":
+      void copyCdn(targets);
+      break;
+    case "cut":
+      hold(targets, true);
+      break;
+    case "copy":
+      hold(targets, false);
+      break;
+    case "paste":
+      pasteInto();
+      break;
+    case "paste-into":
+      if (row) pasteInto(row.prefix);
+      break;
+    case "move-to":
+      void sendTo(targets, true);
       break;
     case "calc-size":
       if (row) requestStats(tab.profileId, tab.bucket, row.prefix);
@@ -763,7 +1070,7 @@ function pickMenu(item: MenuItem) {
       propsOpen.value = true;
       break;
     case "copy-to":
-      void copyTo(targets);
+      void sendTo(targets, false);
       break;
     case "rename":
       void rename(targets);
@@ -795,7 +1102,22 @@ function onKeyDown(event: KeyboardEvent) {
   if (!tab) return;
 
   if (event.ctrlKey || event.metaKey) {
-    switch (event.key.toLowerCase()) {
+    const key = event.key.toLowerCase();
+    if ((key === "c" || key === "x") && window.getSelection()?.toString()) return;
+    switch (key) {
+      case "c":
+        event.preventDefault();
+        if (event.shiftKey) void copyCdn(selectedRows.value);
+        else hold(selectedRows.value, false);
+        break;
+      case "x":
+        event.preventDefault();
+        hold(selectedRows.value, true);
+        break;
+      case "v":
+        event.preventDefault();
+        pasteInto();
+        break;
       case "t":
         event.preventDefault();
         if (event.shiftKey) restoreTab();
@@ -811,7 +1133,7 @@ function onKeyDown(event: KeyboardEvent) {
         break;
       case "a":
         event.preventDefault();
-        tab.selected = viewRows.value.map((r) => r.key);
+        void selectAll(tab);
         break;
       case "f":
         event.preventDefault();
@@ -899,19 +1221,101 @@ function onKeyDown(event: KeyboardEvent) {
 
 function setFilter(event: Event) {
   const tab = activeTab.value;
-  if (tab) tab.filter = (event.target as HTMLInputElement).value;
+  if (!tab) return;
+  tab.filter = (event.target as HTMLInputElement).value;
+  if (tab.filter && !tab.search) void loadAll(tab);
 }
+
+// Mouse side buttons go back and forward.
+const SIDE_BACK = 3;
+const SIDE_FORWARD = 4;
+
+function onSideButton(event: MouseEvent) {
+  if (event.button !== SIDE_BACK && event.button !== SIDE_FORWARD) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.type !== "mouseup" || document.querySelector("dialog[open]")) return;
+  menu.value = null;
+  const tab = activeTab.value;
+  if (tab) walk(tab, event.button === SIDE_BACK ? -1 : 1);
+}
+
+function onOnline() {
+  const tab = activeTab.value;
+  if (tab?.error) void refresh(tab);
+}
+
+// Refreshes the open folder a few seconds after uploads.
+const UPLOAD_REFRESH_MS = 4000;
+const uploadedInto = new Map<string, Place>();
+let uploadTimer: ReturnType<typeof setTimeout> | undefined;
+
+function afterUpload(place: Place) {
+  uploadedInto.set(`${place.profileId}|${place.bucket}|${place.prefix}`, place);
+  if (uploadTimer !== undefined) return;
+  uploadTimer = setTimeout(() => {
+    uploadTimer = undefined;
+    const places = [...uploadedInto.values()];
+    uploadedInto.clear();
+    for (const p of places) forgetAround(p.profileId, p.bucket, p.prefix);
+    const tab = activeTab.value;
+    if (!tab || tab.search || tab.loading) return;
+    const visible = places.some(
+      (p) => p.profileId === tab.profileId && p.bucket === tab.bucket && p.prefix.startsWith(tab.prefix),
+    );
+    if (visible) void refresh(tab, false, true);
+  }, UPLOAD_REFRESH_MS);
+}
+
+const stopUploads = transfers.onUploaded((t) =>
+  afterUpload({ profileId: t.profileId, bucket: t.bucket, prefix: parentPrefix(t.key) }),
+);
+let stopPasteProgress: (() => void) | undefined;
+
+// Saves the open tabs so they come back next time.
+const SESSION_SAVE_MS = 400;
+let sessionTimer: ReturnType<typeof setTimeout> | undefined;
+
+function saveSession() {
+  sessionTimer = undefined;
+  const session: Session = {
+    tabs: tabs.value.map(({ profileId, bucket, prefix }) => ({ profileId, bucket, prefix })),
+    active: tabs.value.findIndex((t) => t.id === activeId.value),
+  };
+  if (session.tabs.some((t) => t.profileId)) void api.saveState("session", session).catch(() => {});
+}
+
+watch(
+  () => tabs.value.map((t) => `${t.profileId}|${t.bucket}|${t.prefix}`).join("\n") + activeId.value,
+  () => {
+    sessionTimer ??= setTimeout(saveSession, SESSION_SAVE_MS);
+  },
+);
 
 onMounted(async () => {
   window.addEventListener("keydown", onKeyDown);
+  window.addEventListener("mousedown", onSideButton, true);
+  window.addEventListener("mouseup", onSideButton, true);
+  window.addEventListener("online", onOnline);
   await startUploadDrop();
   await loadProfiles();
-  newTab(profiles.value[0]?.id ?? "", profiles.value[0]?.defaultBucket ?? "");
+  await restoreTabs();
+  stopPasteProgress = await listen<{ id: string; done: number; total: number }>("paste://progress", (e) => {
+    if (job.value?.id === e.payload.id) job.value = { ...job.value, done: e.payload.done, total: e.payload.total };
+  });
+  if (await transfers.restore()) transfersOpen.value = true;
   // §3: first launch opens the "Add R2 Connection" form instead of an empty grid.
   if (!profiles.value.length) profilesDialog.value?.open();
 });
 
-onUnmounted(() => window.removeEventListener("keydown", onKeyDown));
+onUnmounted(() => {
+  window.removeEventListener("keydown", onKeyDown);
+  window.removeEventListener("mousedown", onSideButton, true);
+  window.removeEventListener("mouseup", onSideButton, true);
+  window.removeEventListener("online", onOnline);
+  stopUploads();
+  stopPasteProgress?.();
+});
 </script>
 
 <template>
@@ -925,12 +1329,18 @@ onUnmounted(() => window.removeEventListener("keydown", onKeyDown));
             :title="[profiles.find((p) => p.id === tab.profileId)?.name, tab.bucket, tab.prefix].filter(Boolean).join(' / ')"
             @click="show(tab)" @auxclick="$event.button === 1 && closeTab(tab.id)">
             <UiIcon name="bucket" />
-            <span class="tlabel">{{ tab.prefix ? basename(tab.prefix.replace(/\/$/, '')) : tab.bucket || 'Buckets' }}</span>
+            <span class="tlabel">{{ tab.prefix ? basename(tab.prefix.replace(/\/$/, '')) : tab.bucket || connectionName(tab.profileId) || 'Buckets' }}</span>
           </button>
           <button type="button" class="tclose" aria-label="Close tab" title="Close tab (Ctrl+W)" @click="closeTab(tab.id)"><UiIcon name="close" /></button>
         </div>
       </div>
       <button type="button" class="icon-button add" aria-label="New tab" title="New tab (Ctrl+T)" @click="duplicateTab"><UiIcon name="plus" /></button>
+      <details v-if="profiles.length" class="action-menu connections" @keydown.esc="($event.currentTarget as HTMLElement).removeAttribute('open')">
+        <summary title="Switch connection"><span>{{ connectionName(activeTab?.profileId ?? "") || "Open connection" }}</span> <UiIcon name="chevron" /></summary>
+        <div class="action-options">
+          <button v-for="profile in profiles" :key="profile.id" type="button" :class="{ on: profile.id === activeTab?.profileId }" @click="openConnection(profile)"><UiIcon name="bucket" /> {{ profile.name }}</button>
+        </div>
+      </details>
       <span class="grow"></span>
       <button type="button" @click="profilesDialog?.open()">Connections</button>
       <button type="button" :class="{ on: transfersOpen }" :aria-pressed="transfersOpen" @click="transfersOpen = !transfersOpen">
@@ -1007,6 +1417,9 @@ onUnmounted(() => window.removeEventListener("keydown", onKeyDown));
         :sort-key="activeTab?.sortKey ?? 'name'"
         :sort-dir="activeTab?.sortDir ?? 1"
         :loading="activeTab?.loading ?? false"
+        :error="activeTab?.error ?? ''"
+        :dimmed="cutKeys"
+        @retry="activeTab && refresh(activeTab)"
         :has-more="!!activeTab?.nextToken"
         :profile-id="activeTab?.profileId ?? ''"
         :bucket="activeTab?.bucket ?? ''"
@@ -1023,6 +1436,9 @@ onUnmounted(() => window.removeEventListener("keydown", onKeyDown));
         :profile-id="activeTab?.profileId ?? ''"
         :bucket="activeTab?.bucket ?? ''"
         :loading="activeTab?.loading ?? false"
+        :error="activeTab?.error ?? ''"
+        :dimmed="cutKeys"
+        @retry="activeTab && refresh(activeTab)"
         :has-more="!!activeTab?.nextToken"
         @select="selectRow"
         @open="openRow"
@@ -1043,13 +1459,17 @@ onUnmounted(() => window.removeEventListener("keydown", onKeyDown));
 
     <footer class="status" role="status">
       <span v-if="activeTab?.error" class="err">{{ activeTab.error }}</span>
+      <template v-else-if="job">
+        <span>{{ job.cut ? "Moving" : "Copying" }}{{ job.total ? ` ${job.done} of ${job.total}` : "" }}…</span>
+        <button type="button" class="stop" @click="api.cancelTransfer(job.id)">Stop</button>
+      </template>
       <span v-else-if="notice">{{ notice }}</span>
       <span v-else-if="activeTab?.loading">Working…</span>
       <span v-else-if="activeTab?.search">
         Search “{{ activeTab.search }}” · {{ activeTab.searchNote }}
       </span>
       <span v-else-if="activeTab">
-        {{ activeTab.folderCount }} folders · {{ activeTab.fileCount }} files ·
+        {{ activeTab.folderCount }} folders · {{ activeTab.fileCount }}{{ activeTab.nextToken ? "+" : "" }} files ·
         {{ formatBytes(activeTab.totalSize) }}
       </span>
       <span v-else>No tab open.</span>
@@ -1060,7 +1480,8 @@ onUnmounted(() => window.removeEventListener("keydown", onKeyDown));
       <span class="connection-status">{{ profiles.find((p) => p.id === activeTab?.profileId)?.name || "No connection" }}</span>
     </footer>
 
-    <ProfilesDialog ref="profilesDialog" :profiles="profiles" @saved="loadProfiles" />
+    <ProfilesDialog ref="profilesDialog" :profiles="profiles" @saved="connectionsChanged" />
+    <FolderPicker ref="folderPicker" :profiles="profiles" />
     <PropertiesDialog
       :profile-id="activeTab?.profileId ?? ''"
       :bucket="activeTab?.bucket ?? ''"
