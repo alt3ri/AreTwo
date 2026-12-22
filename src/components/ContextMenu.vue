@@ -1,9 +1,13 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted } from "vue";
+import { onMounted, onUnmounted, ref } from "vue";
 import type { MenuItem } from "../rows";
 
 const { x, y, items } = defineProps<{ x: number; y: number; items: MenuItem[] }>();
 const emit = defineEmits<{ pick: [item: MenuItem]; close: [] }>();
+
+const menu = ref<HTMLUListElement | null>(null);
+const spot = ref({ x, y });
+const EDGE = 8;
 
 function onPointerDown(event: MouseEvent) {
   if (!(event.target as HTMLElement).closest(".ctx")) emit("close");
@@ -14,6 +18,14 @@ function onKey(event: KeyboardEvent) {
 }
 
 onMounted(() => {
+  // Keep the menu inside the window.
+  const box = menu.value?.getBoundingClientRect();
+  if (box) {
+    spot.value = {
+      x: Math.max(EDGE, Math.min(x, window.innerWidth - box.width - EDGE)),
+      y: Math.max(EDGE, Math.min(y, window.innerHeight - box.height - EDGE)),
+    };
+  }
   window.addEventListener("mousedown", onPointerDown, true);
   window.addEventListener("keydown", onKey);
 });
@@ -24,15 +36,16 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <ul class="ctx" :style="{ left: x + 'px', top: y + 'px' }">
-    <li v-for="item in items" :key="item.id">
+  <ul ref="menu" class="ctx" :style="{ left: spot.x + 'px', top: spot.y + 'px' }">
+    <li v-for="item in items" :key="item.id" :class="{ divider: item.divider }">
       <button
         type="button"
         :class="{ danger: item.danger }"
         :disabled="item.disabled"
         @click="emit('pick', item)"
       >
-        {{ item.label }}
+        <span>{{ item.label }}</span>
+        <kbd v-if="item.hint">{{ item.hint }}</kbd>
       </button>
     </li>
   </ul>
@@ -42,8 +55,10 @@ onUnmounted(() => {
 .ctx {
   position: fixed;
   z-index: 60;
-  min-width: 200px;
+  min-width: 240px;
+  max-height: calc(100vh - 16px);
   margin: 0;
+  overflow: auto;
   padding: 4px;
   list-style: none;
   background: var(--color-raised);
@@ -52,9 +67,11 @@ onUnmounted(() => {
   box-shadow: 0 10px 28px var(--color-backdrop);
 }
 .ctx button {
-  display: block;
+  display: flex;
+  justify-content: space-between;
+  gap: 24px;
   width: 100%;
-  padding: 6px 10px;
+  padding: 5px 10px;
   border: 0;
   border-radius: 4px;
   background: none;
@@ -62,6 +79,11 @@ onUnmounted(() => {
   font: inherit;
   text-align: left;
   cursor: pointer;
+}
+.ctx .divider {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--color-line);
 }
 .ctx button:hover:not(:disabled) {
   background: var(--color-line);

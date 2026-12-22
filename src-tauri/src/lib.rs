@@ -1,9 +1,14 @@
 mod dpapi;
+mod etag;
+mod images;
+mod paste;
 mod r2;
 mod store;
+mod upload;
 mod walk;
 
-use r2::{FolderStats, ListPage, ObjectInfo, R2, SearchResult, TextPreview};
+use paste::{PasteReport, PasteRequest};
+use r2::{FolderStats, ListPage, ObjectInfo, R2, SearchResult, TextPreview, UploadOutcome};
 use tauri::{AppHandle, State};
 
 #[tauri::command]
@@ -64,9 +69,38 @@ async fn read_image(
     profile_id: String,
     bucket: String,
     key: String,
-    max_bytes: i64,
 ) -> Result<String, String> {
-    r2.read_image(&profile_id, &bucket, &key, max_bytes).await
+    r2.read_image(&profile_id, &bucket, &key).await
+}
+
+#[tauri::command]
+async fn read_thumb(
+    r2: State<'_, R2>,
+    profile_id: String,
+    bucket: String,
+    key: String,
+    etag: String,
+) -> Result<String, String> {
+    r2.read_thumb(&profile_id, &bucket, &key, &etag).await
+}
+
+#[tauri::command]
+async fn paste_objects(
+    app: AppHandle,
+    r2: State<'_, R2>,
+    job: PasteRequest,
+) -> Result<PasteReport, String> {
+    r2.paste(Some(&app), job).await
+}
+
+#[tauri::command]
+async fn load_state(file: store::StateFile) -> Result<String, String> {
+    store::load_state(file)
+}
+
+#[tauri::command]
+async fn save_state(file: store::StateFile, json: String) -> Result<(), String> {
+    store::save_state(file, &json)
 }
 
 #[tauri::command]
@@ -79,7 +113,7 @@ async fn upload_object(
     path: String,
     transfer_id: String,
     replace: bool,
-) -> Result<(), String> {
+) -> Result<UploadOutcome, String> {
     r2.upload(Some(&app), &profile_id, &bucket, &key, &path, &transfer_id, replace)
         .await
 }
@@ -117,6 +151,16 @@ async fn presign_get(
     expires_secs: i64,
 ) -> Result<String, String> {
     r2.presign_get(&profile_id, &bucket, &key, expires_secs).await
+}
+
+#[tauri::command]
+async fn list_tree(
+    r2: State<'_, R2>,
+    profile_id: String,
+    bucket: String,
+    prefix: String,
+) -> Result<Vec<String>, String> {
+    r2.list_tree(&profile_id, &bucket, &prefix).await
 }
 
 #[tauri::command]
@@ -176,19 +220,6 @@ async fn copy_object(
 }
 
 #[tauri::command]
-async fn copy_prefix(
-    r2: State<'_, R2>,
-    profile_id: String,
-    bucket: String,
-    from_prefix: String,
-    to_prefix: String,
-    replace: bool,
-) -> Result<i64, String> {
-    r2.copy_prefix(&profile_id, &bucket, &from_prefix, &to_prefix, replace)
-        .await
-}
-
-#[tauri::command]
 async fn create_folder(
     r2: State<'_, R2>,
     profile_id: String,
@@ -228,6 +259,7 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    std::thread::spawn(images::prune_cache);
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -241,17 +273,21 @@ pub fn run() {
             head_object,
             read_text,
             read_image,
+            read_thumb,
+            paste_objects,
+            load_state,
+            save_state,
             upload_object,
             download_object,
             cancel_transfer,
             test_connection,
             presign_get,
             folder_stats,
+            list_tree,
             search_objects,
             delete_objects,
             delete_prefix,
             copy_object,
-            copy_prefix,
             create_folder,
             create_file,
             walk::expand_upload_paths,

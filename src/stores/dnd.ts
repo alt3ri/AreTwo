@@ -5,7 +5,7 @@
 import { ref } from "vue";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import * as api from "../api";
-import { joinPrefix } from "../rows";
+import { basename, joinPrefix, matchFolders } from "../rows";
 import { useTransfers } from "./transfers";
 
 export interface UploadTarget {
@@ -17,7 +17,11 @@ export interface UploadTarget {
 /** Expands dropped/picked paths into upload candidates; folders are walked recursively. */
 export const expandPaths = (paths: string[]) => api.expandUploadPaths(paths);
 
-export function useUploadDrop(target: () => UploadTarget | null) {
+export function useUploadDrop(
+  target: () => UploadTarget | null,
+  onQueued: (count: number, renamed: string[]) => void,
+  onError: (error: string) => void,
+) {
   const dragging = ref(false);
   const transfers = useTransfers();
   let started = false;
@@ -27,9 +31,21 @@ export function useUploadDrop(target: () => UploadTarget | null) {
     const dest = target();
     if (!dest || !paths.length) return 0;
     const files = await expandPaths(paths);
+    // Upload into existing folders when the names match.
+    const folders = await matchFolders(
+      dest.prefix,
+      files.map((f) => f.rel),
+      async (prefix) => (await api.listFolders(dest.profileId, dest.bucket, prefix)).map((f) => f.name),
+    );
+    const renamed = new Set<string>();
     for (const file of files) {
-      transfers.upload(dest.profileId, dest.bucket, joinPrefix(dest.prefix, file.rel), file.path);
+      const cut = file.rel.lastIndexOf("/");
+      const dir = cut < 0 ? "" : file.rel.slice(0, cut);
+      const prefix = folders.get(dir) ?? dest.prefix;
+      if (dir && prefix !== `${dest.prefix}${dir}/`) renamed.add(prefix);
+      transfers.upload(dest.profileId, dest.bucket, joinPrefix(prefix, basename(file.rel)), file.path);
     }
+    onQueued(files.length, [...renamed]);
     return files.length;
   }
 
@@ -45,7 +61,7 @@ export function useUploadDrop(target: () => UploadTarget | null) {
           dragging.value = false;
         } else if (payload.type === "drop") {
           dragging.value = false;
-          void upload(payload.paths);
+          void upload(payload.paths).catch((e: unknown) => onError(String(e)));
         }
       });
     } catch {

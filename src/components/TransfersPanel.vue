@@ -12,6 +12,14 @@ const {
   activeCount,
   queuedCount,
   failedCount,
+  skippedCount,
+  conflictCount,
+  restored,
+  offline,
+  rate,
+  retryFailed,
+  replaceConflicts,
+  discardQueued,
   cancel,
   retry,
   remove,
@@ -42,6 +50,10 @@ function left(total: number, transferred: number, speed: number): string {
   return seconds < 60 ? `${seconds}s left` : `${Math.floor(seconds / 60)}m ${seconds % 60}s left`;
 }
 
+function speed(bytes: number): string {
+  return `${formatBytes(Math.round(bytes))}/s (${((bytes * 8) / 1e6).toFixed(1)} Mbps)`;
+}
+
 async function reveal(path: string) {
   try {
     await api.revealInExplorer(path);
@@ -55,13 +67,24 @@ async function reveal(path: string) {
   <section class="panel">
     <header class="thead">
       <strong>Transfers</strong>
-      <span class="counts">{{ activeCount }} active · {{ queuedCount }} queued · {{ failedCount }} failed</span>
+      <span class="counts">{{ activeCount }} active · {{ queuedCount }} queued · {{ failedCount }} failed<template v-if="skippedCount"> · {{ skippedCount }} already uploaded, skipped</template></span>
+      <span v-if="rate.upload" class="rate" title="Total upload speed of all transfers">↑ {{ speed(rate.upload) }}</span>
+      <span v-if="rate.download" class="rate" title="Total download speed of all transfers">↓ {{ speed(rate.download) }}</span>
+      <button v-if="conflictCount" type="button" @click="replaceConflicts">Replace {{ conflictCount }} existing</button>
+      <button v-if="failedCount > conflictCount" type="button" @click="retryFailed">Retry failed</button>
       <button type="button" :class="{ on: queuePaused }" @click="togglePause">
         {{ queuePaused ? "Resume" : "Pause" }}
       </button>
       <button type="button" @click="clearCompleted">Clear finished</button>
       <button type="button" class="x" @click="emit('close')">✕</button>
     </header>
+
+    <p v-if="restored" class="resume">
+      <span>{{ restored }} transfer{{ restored === 1 ? "" : "s" }} did not finish last time. Anything already uploaded will be skipped.</span>
+      <button type="button" class="on" @click="togglePause">Resume</button>
+      <button type="button" @click="discardQueued">Discard</button>
+    </p>
+    <p v-else-if="offline" class="resume">No connection. Transfers continue by themselves when it returns.</p>
 
     <p v-if="!items.length" class="none">No transfers yet.</p>
 
@@ -70,7 +93,7 @@ async function reveal(path: string) {
         <div class="line">
           <span class="arrow">{{ t.kind === "upload" ? "↑" : "↓" }}</span>
           <span class="name">{{ t.name }}</span>
-          <span class="status">{{ t.status }}</span>
+          <span class="status">{{ t.status === "skipped" ? "already uploaded" : t.status }}</span>
         </div>
         <div class="bar">
           <div class="fill" :style="{ width: percent(t.transferred, t.total) + '%' }"></div>
@@ -79,13 +102,14 @@ async function reveal(path: string) {
           <span>
             {{ formatBytes(t.transferred) }}<template v-if="t.total"> / {{ formatBytes(t.total) }}</template>
           </span>
-          <span v-if="t.speed">{{ formatBytes(t.speed) }}/s</span>
+          <span v-if="t.speed">{{ formatBytes(Math.round(t.speed)) }}/s</span>
           <span v-if="t.eta">{{ left(t.total, t.transferred, t.speed) }}</span>
           <span class="spacer"></span>
           <button v-if="t.status === 'active' || t.status === 'queued'" type="button" @click="cancel(t.id)">
             Cancel
           </button>
-          <button v-if="t.status === 'failed' || t.status === 'canceled'" type="button" @click="retry(t.id)">
+          <button v-if="t.conflict" type="button" @click="retry(t.id, true)">Replace</button>
+          <button v-else-if="t.status === 'failed' || t.status === 'canceled'" type="button" @click="retry(t.id)">
             Retry
           </button>
           <button
@@ -125,6 +149,24 @@ async function reveal(path: string) {
   color: var(--color-text-faint);
   font-size: 12px;
 }
+.rate {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.resume {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-accent-soft);
+  font-size: 12px;
+}
+.resume span {
+  flex: 1;
+}
+.resume button,
 .thead button,
 .list button {
   padding: 3px 8px;
@@ -194,7 +236,8 @@ async function reveal(path: string) {
   background: var(--color-accent);
   transition: width 0.2s linear;
 }
-.list li.done .fill {
+.list li.done .fill,
+.list li.skipped .fill {
   background: var(--color-ok);
 }
 .list li.failed .fill,

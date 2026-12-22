@@ -4,9 +4,14 @@ import assert from "node:assert/strict";
 import {
   basename,
   bucketRows,
+  cdnUrl,
   extensionOf,
   filterRows,
   formatBytes,
+  localName,
+  localPaths,
+  matchFolders,
+  normalizeBase,
   pageRows,
   parentPrefix,
   previewKind,
@@ -107,6 +112,43 @@ assert.equal(typeLabel("manga", "folder"), "Folder");
 assert.deepEqual(
   sortRows(rows, { key: "type", dir: 1 }).map((r) => typeLabel(r.name, r.kind)),
   ["Folder", "Folder", "WebP image", "WebP image"],
+);
+
+assert.equal(
+  cdnUrl("https://cdn.example.com/", "My | Folder/a b#1.zip"),
+  "https://cdn.example.com/My%20%7C%20Folder/a%20b%231.zip",
+);
+assert.equal(normalizeBase(" cdn.example.com/ "), "https://cdn.example.com");
+assert.equal(normalizeBase("  "), null);
+
+const tree: Record<string, string[]> = {
+  "Base/": ["photos", "Docs", "docs"],
+  "Base/photos/": ["Summer"],
+};
+let listings = 0;
+const folders = await matchFolders(
+  "Base/",
+  ["top.zip", "Photos/summer/Beach/a.zip", "Photos/summer/Beach/b.zip", "Docs/c.zip", "New/Sub/d.zip"],
+  async (prefix) => {
+    listings++;
+    return tree[prefix] ?? [];
+  },
+);
+assert.equal(folders.get(""), "Base/");
+assert.equal(folders.get("Photos/summer/Beach"), "Base/photos/Summer/Beach/", "reuses folders that differ only by case");
+assert.equal(folders.get("Docs"), "Base/Docs/", "an exact match always wins");
+assert.equal(folders.get("New/Sub"), "Base/New/Sub/");
+assert.equal(listings, 3, "each existing folder is listed once");
+
+assert.equal(localName("My | Folder"), "My _ Folder", "Windows cannot store |");
+assert.equal(localName(".."), "__", "a key cannot climb out of the chosen folder");
+assert.equal(localName("con.txt"), "_con.txt");
+assert.equal(localName("console.txt"), "console.txt");
+assert.equal(localName("日本語 1.png"), "日本語 1.png");
+assert.deepEqual(
+  localPaths(["A/Summer/Beach/x.png", "A/summer/beach/X.png", "A/b", "A/b/c.txt", "A//d", "A/../../e"]),
+  ["A/Summer/Beach/x.png", "A/summer/beach/X (2).png", "A/b (2)", "A/b/c.txt", "A/_/d", "A/__/__/e"],
+  "keeps sub-folders and never lets two files share one local name",
 );
 
 console.log("rows.check: all assertions passed");

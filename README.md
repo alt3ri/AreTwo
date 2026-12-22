@@ -117,7 +117,7 @@ Notes:
 * The build embeds `dist\` — `beforeBuildCommand` runs `pnpm build` for you, so never ship a stale frontend.
 * Builds are **unsigned**. Windows SmartScreen will warn on first launch of a downloaded copy; that needs a code-signing certificate (not configured yet).
 * Installer names come from `productName` in `src-tauri\tauri.conf.json` (`"AreTwo - R2 Explorer"`). The executable is `aretwo.exe`.
-* Config lives in `%APPDATA%\R2Explorer\`, caches nowhere yet — deleting that folder resets the app.
+* Config lives in `%APPDATA%\R2Explorer\`, thumbnails and the unfinished transfer list live there too — deleting that folder resets the app.
 
 ---
 
@@ -133,11 +133,12 @@ You need four values from the Cloudflare dashboard (R2 → **Manage R2 API Token
 | Secret access key | The token's Secret Access Key (shown once) |
 | Endpoint | Leave blank — derived as `https://<account-id>.r2.cloudflarestorage.com` |
 | Default bucket | Optional; the tab opens here |
+| CDN address | Optional; the bucket's public address (`https://pub-xxxx.r2.dev` or a custom domain), used by "Copy CDN link" |
 
 Two things that bite people:
 
 1. **The endpoint is a bare host.** `https://<account-id>.r2.cloudflarestorage.com/example-bucket` is a *URL to a bucket*, not an S3 endpoint. The dialog strips a pasted `/bucket` tail automatically, and empty means "derive it from the account ID".
-2. **A custom domain** (e.g. `assets.example.com`) is for public delivery. It is not the S3 API and the app ignores it.
+2. **A custom domain** (e.g. `assets.example.com`) is for public delivery. It is not the S3 API: put it in **CDN address**, which is what "Copy CDN link" uses, never in **Endpoint**.
 
 Read-only connections: tick the box and every mutating command (upload, create, copy, rename, delete) is refused by a single guard in the Rust layer, not by UI checks.
 
@@ -145,23 +146,23 @@ Read-only connections: tick the box and every mutating command (upload, create, 
 
 ## Features
 
-**Browsing** — connections, buckets, prefixes-as-folders, tabs (`Ctrl+T`), per-tab back/forward history, breadcrumb + `r2://` address bar, filter, pagination over large prefixes, 26px density, virtualized table (only visible rows exist in the DOM).
+**Browsing** — every saved connection opens in its own tab at startup and the last open folders are restored; a connection menu next to the tabs switches accounts; connections, buckets, prefixes-as-folders, tabs (`Ctrl+T`), per-tab back/forward history, breadcrumb + `r2://` address bar, filter, pagination over large prefixes, 26px density, virtualized table (only visible rows exist in the DOM).
 
 **Columns** — Name, Type, Date Modified, Folders, Files, Size by default; ETag, Storage Class, Extension, Full Key via right-click on the header; drag to resize; sortable; layout persists.
 
 **Folder statistics** — R2 has no folders, so Folders/Files/Size per row cost a paginated scan. They load lazily for visible rows only, three at a time, cached 30 minutes, with right-click → Calculate / Refresh folder statistics.
 
-**Preview** — images (fit/100%, `data:` URLs, oversized files refused before download), text and code with a line-number gutter, wrapping, JSON pretty-print, line/size/type footer, Copy; folder preview shows the same stats as the columns; unknown types fall back to metadata.
+**Preview** — images (fit/100%, including TGA, DDS and TIFF textures, which are converted for display), text and code with a line-number gutter, wrapping, JSON pretty-print, line/size/type footer, Copy; folder preview shows the same stats as the columns; unknown types fall back to metadata.
 
-**Gallery** — virtualized tile grid for image-heavy buckets; tiles fetch a capped image only when they scroll into view; memory-bounded cache.
+**Gallery** — virtualized tile grid for image-heavy buckets; tiles load only when they scroll into view; images up to 64 MB are downscaled to small thumbnails that are cached on disk, and failed loads are retried.
 
-**Transfers** — queue with three parallel jobs, real byte progress (multipart above 8 MiB), speed/ETA, cancel, retry, pause, clear finished, Windows taskbar progress, drag-and-drop upload from Explorer (folders are walked recursively, symlinks skipped), per-folder download that keeps the structure.
+**Transfers** — queue with up to eight parallel connections, real byte progress, files above 8 MiB are sent in parallel 8 MiB parts and continue from the last finished part after a dropped connection or power cut, speed/ETA and total speed, cancel, retry, pause, clear finished, files already in the bucket are recognised by content and skipped, unfinished transfers are offered again after a crash or power cut, transfers wait and continue when the connection drops, Windows taskbar progress, drag-and-drop upload from Explorer (folders are walked recursively, symlinks skipped), folder download with all sub-folders (characters Windows does not allow in names become `_`).
 
-**File management** — upload, upload folder, download, download folder, new folder, new file, rename (implemented as copy + delete, since S3 has no rename), copy to another prefix, delete (batched 1000 keys per request), multi-select, confirmation dialog for destructive actions.
+**File management** — upload, upload folder, download, download folder, new folder, new file, rename (implemented as copy + delete, since S3 has no rename; folders show progress, can be stopped and continued, and can merge into an existing folder), cut/copy/paste and Move to… / Copy to… across folders, buckets and connections, delete (batched 1000 keys per request), multi-select, confirmation dialog for destructive actions.
 
 **Search** — filter the current listing instantly, or search the whole bucket with wildcards: `*.webp`, `manga/*/01.webp`, or plain substrings. Server-side scan, 50-page cap, reports how much it scanned.
 
-**Sharing** — copy object key, copy `r2://` URI, create a presigned GET link (5 min / 1 h / 24 h / 7 days / custom, capped at R2's 7-day maximum).
+**Sharing** — copy CDN links for one or many files, copy object key, copy `r2://` URI, create a presigned GET link (5 min / 1 h / 24 h / 7 days / custom, capped at R2's 7-day maximum).
 
 **Properties** — size, content type, modified, ETag, storage class, cache-control, custom metadata, plus prefix stats for folders.
 
@@ -173,7 +174,9 @@ Read-only connections: tick the box and every mutating command (upload, create, 
 | --- | --- |
 | `Enter` | Open folder / preview file |
 | `Backspace`, `Alt+↑` | Parent folder |
-| `Alt+←`, `Alt+→` | Back / forward |
+| `Alt+←`, `Alt+→`, mouse side buttons | Back / forward |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste files and folders |
+| `Ctrl+Shift+C` | Copy CDN links of the selected files |
 | `F5` | Refresh |
 | `F2` | Rename |
 | `Delete` | Delete selection (confirms) |
@@ -232,9 +235,8 @@ Both environment variables are required; the test has no default account or buck
 ## Known gaps
 
 * No PDF / XLSX / DOCX / archive preview — images, text, code and metadata only.
-* No on-disk thumbnail cache and no SQLite metadata index; folder stats and search rescan R2 (cached in memory for 30 minutes).
+* No SQLite metadata index; folder stats and search rescan R2 (cached in memory for 30 minutes).
 * Pause is queue-level; a transfer in flight can only be cancelled and retried.
-* No cut/paste shortcut — a "move" is Copy to… followed by deleting the source.
 * No drag-out to Explorer, no code signing, no auto-update.
 * UI is dark-only and English-only.
 

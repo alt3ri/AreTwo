@@ -5,6 +5,7 @@ use crate::dpapi;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -16,6 +17,9 @@ pub struct Profile {
     pub access_key_id: String,
     pub endpoint: Option<String>,
     pub default_bucket: Option<String>,
+    /// Public delivery base (r2.dev or custom domain) for "Copy CDN link".
+    #[serde(default)]
+    pub public_base_url: Option<String>,
     pub read_only: bool,
     pub created_at: String,
     pub last_used_at: Option<String>,
@@ -53,13 +57,45 @@ fn load_secrets() -> Result<BTreeMap<String, String>, String> {
 
 fn write_secrets(map: &BTreeMap<String, String>) -> Result<(), String> {
     let json = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
-    std::fs::write(secrets_path()?, json).map_err(|e| format!("write credentials: {e}"))
+    write_atomic(&secrets_path()?, &json)
 }
 
 pub fn write_atomic(path: &PathBuf, contents: &str) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, contents).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()
+        })
+        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("replace {}: {e}", path.display()))
+}
+
+/// App state kept between runs.
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub enum StateFile {
+    Transfers,
+    Session,
+}
+
+fn state_path(file: StateFile) -> Result<PathBuf, String> {
+    Ok(data_dir()?.join(match file {
+        StateFile::Transfers => "transfers.json",
+        StateFile::Session => "session.json",
+    }))
+}
+
+pub fn load_state(file: StateFile) -> Result<String, String> {
+    let path = state_path(file)?;
+    if !path.exists() {
+        return Ok("null".into());
+    }
+    std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))
+}
+
+pub fn save_state(file: StateFile, json: &str) -> Result<(), String> {
+    write_atomic(&state_path(file)?, json)
 }
 
 pub fn load_profiles() -> Result<Vec<Profile>, String> {

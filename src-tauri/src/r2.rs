@@ -1,18 +1,22 @@
 //! R2 (S3-compatible) client. Keys are flat: folders are just prefixes.
 
-use crate::store;
-use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+use crate::upload::{Job, CONNECTIONS};
+use crate::{etag, images, store};
+use aws_sdk_s3::config::timeout::TimeoutConfig;
+use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, StalledStreamProtectionConfig};
+use crate::etag::Verdict;
+use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use aws_sdk_s3::primitives::{ByteStream, DateTime};
 use aws_sdk_s3::presigning::PresigningConfig;
-use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier};
+use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 use aws_sdk_s3::{Client, Config};
-use base64::Engine;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
 
 pub const MAX_KEYS: i32 = 1000;
 
@@ -24,12 +28,77 @@ const SEARCH_PAGES: usize = 50;
 
 /// Multipart chunk size. 8 MiB keeps the part count low (a 10,000-part upload
 /// still reaches 80 GB) while making progress move on multi-GB files.
-const PART_SIZE: u64 = 8 * 1024 * 1024;
+pub const PART_SIZE: u64 = 8 * 1024 * 1024;
+const MAX_PARTS: u64 = 9_000;
+const IMAGE_JOBS: usize = 4;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+const REPORT_EVERY: Duration = Duration::from_millis(200);
+const PREVIEW_CAP: i64 = 200_000_000;
 
-#[derive(Default)]
 pub struct R2 {
     clients: Mutex<HashMap<String, Client>>,
     canceled: Mutex<HashSet<String>>,
+    image_jobs: Semaphore,
+    pub upload_slots: Semaphore,
+    pub open_uploads: Mutex<HashSet<String>>,
+}
+
+impl Default for R2 {
+    fn default() -> Self {
+        Self {
+            clients: Mutex::default(),
+            canceled: Mutex::default(),
+            image_jobs: Semaphore::new(IMAGE_JOBS),
+            upload_slots: Semaphore::new(CONNECTIONS),
+            open_uploads: Mutex::default(),
+        }
+    }
+}
+
+/// Result of an upload.
+#[derive(Serialize, Debug, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub enum UploadOutcome {
+    Uploaded,
+    Skipped,
+    Conflict,
+}
+
+/// Uses bigger parts for huge files, to stay under the part limit.
+pub fn part_size_for(total: u64) -> u64 {
+    PART_SIZE.max(total.div_ceil(MAX_PARTS))
+}
+
+/// Checks if the same file is already in the bucket.
+async fn already_uploaded(
+    path: &str,
+    total: u64,
+    remote: &HeadObjectOutput,
+) -> Result<bool, String> {
+    if remote.content_length().unwrap_or(-1) != total as i64 {
+        return Ok(false);
+    }
+    let etag = remote.e_tag().unwrap_or_default().to_string();
+    let local = std::path::PathBuf::from(path);
+    let verdict = tokio::task::spawn_blocking(move || {
+        etag::compare(&local, total, &etag, part_size_for(total))
+    })
+    .await
+    .map_err(err)?
+    .map_err(|e| format!("cannot read {path}: {e}"))?;
+    Ok(match verdict {
+        Verdict::Same => true,
+        Verdict::Different => false,
+        Verdict::Unknown => {
+            let edited = std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|t| t.as_secs() as i64);
+            matches!((edited, remote.last_modified()), (Some(edited), Some(sent)) if sent.secs() >= edited)
+        }
+    })
 }
 
 #[derive(Serialize)]
@@ -127,8 +196,20 @@ pub fn file_name(key: &str) -> String {
     }
 }
 
-fn err<E: std::fmt::Display>(e: E) -> String {
-    e.to_string()
+/// Top-level message plus every underlying cause, so "dispatch failure"
+/// becomes e.g. "dispatch failure: io error: ... certificate expired".
+pub fn err<E: std::error::Error>(e: E) -> String {
+    let mut msg = e.to_string();
+    let mut src = e.source();
+    while let Some(cause) = src {
+        let text = cause.to_string();
+        if !msg.contains(&text) {
+            msg.push_str(": ");
+            msg.push_str(&text);
+        }
+        src = cause.source();
+    }
+    msg
 }
 
 /// Folders are zero-byte objects whose key ends in `/`.
@@ -202,7 +283,7 @@ pub fn key_matches(query: &str, key: &str) -> bool {
     true
 }
 
-async fn delete_keys(client: &Client, bucket: &str, keys: &[String]) -> Result<(), String> {
+pub async fn delete_keys(client: &Client, bucket: &str, keys: &[String]) -> Result<(), String> {
     for chunk in keys.chunks(DELETE_BATCH) {
         let mut objects = Vec::with_capacity(chunk.len());
         for key in chunk {
@@ -229,11 +310,20 @@ async fn delete_keys(client: &Client, bucket: &str, keys: &[String]) -> Result<(
 
 // ---------- client plumbing ----------
 
-fn endpoint_for(profile: &store::Profile) -> String {
+pub fn endpoint_for(profile: &store::Profile) -> String {
     match profile.endpoint.as_deref().map(str::trim) {
         Some(e) if !e.is_empty() => e.trim_end_matches('/').to_string(),
-        _ => format!("https://{}.r2.cloudflarestorage.com", profile.account_id.trim()),
+        _ => format!("https://{}.r2.cloudflarestorage.com", bare_account_id(&profile.account_id)),
     }
+}
+
+/// Accept a pasted host or URL in the Account ID field
+/// ("https://<id>.r2.cloudflarestorage.com/bucket") and keep just "<id>".
+fn bare_account_id(raw: &str) -> &str {
+    let s = raw.trim();
+    let s = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")).unwrap_or(s);
+    let s = s.split('/').next().unwrap_or(s);
+    s.split('.').next().unwrap_or(s)
 }
 
 impl R2 {
@@ -258,6 +348,10 @@ impl R2 {
                 "r2-explorer",
             ))
             .force_path_style(true)
+            .timeout_config(TimeoutConfig::builder().connect_timeout(CONNECT_TIMEOUT).build())
+            .stalled_stream_protection(
+                StalledStreamProtectionConfig::enabled().grace_period(STALL_TIMEOUT).build(),
+            )
             .build();
         let client = Client::from_conf(conf);
         self.clients
@@ -267,21 +361,21 @@ impl R2 {
         Ok(client)
     }
 
-    fn conn(&self, profile_id: &str) -> Result<(store::Profile, Client), String> {
+    pub fn conn(&self, profile_id: &str) -> Result<(store::Profile, Client), String> {
         let profile = store::profile_by_id(profile_id)?;
         let client = self.client_for(&profile)?;
         Ok((profile, client))
     }
 
     /// Same as `conn`, but refuses when the profile is read-only.
-    fn write_conn(&self, profile_id: &str) -> Result<(store::Profile, Client), String> {
+    pub fn write_conn(&self, profile_id: &str) -> Result<(store::Profile, Client), String> {
         let (profile, client) = self.conn(profile_id)?;
         writable(&profile)?;
         Ok((profile, client))
     }
 
     /// `None` when there is no UI attached (live tests): progress is just dropped.
-    fn emit(&self, app: Option<&AppHandle>, id: &str, transferred: i64, total: i64) {
+    pub fn emit(&self, app: Option<&AppHandle>, id: &str, transferred: i64, total: i64) {
         if let Some(app) = app {
             let _ = app.emit(
                 "transfer://progress",
@@ -298,25 +392,46 @@ impl R2 {
         self.canceled.lock().unwrap().insert(id.to_string());
     }
 
-    fn is_canceled(&self, id: &str) -> bool {
+    pub fn is_canceled(&self, id: &str) -> bool {
         self.canceled.lock().unwrap().contains(id)
     }
 
-    fn clear_cancel(&self, id: &str) {
+    pub fn clear_cancel(&self, id: &str) {
         self.canceled.lock().unwrap().remove(id);
     }
 
-    async fn exists(client: &Client, bucket: &str, key: &str) -> Result<bool, String> {
+    async fn head(
+        client: &Client,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Option<HeadObjectOutput>, String> {
         match client.head_object().bucket(bucket).key(key).send().await {
-            Ok(_) => Ok(true),
-            Err(e) if e.as_service_error().map(|s| s.is_not_found()).unwrap_or(false) => Ok(false),
+            Ok(found) => Ok(Some(found)),
+            Err(e) if e.as_service_error().map(|s| s.is_not_found()).unwrap_or(false) => Ok(None),
             Err(e) => Err(err(e)),
         }
     }
 
+    async fn exists(client: &Client, bucket: &str, key: &str) -> Result<bool, String> {
+        Ok(Self::head(client, bucket, key).await?.is_some())
+    }
+
     pub async fn list_buckets(&self, profile_id: &str) -> Result<Vec<String>, String> {
-        let (_, client) = self.conn(profile_id)?;
-        let out = client.list_buckets().send().await.map_err(err)?;
+        let (profile, client) = self.conn(profile_id)?;
+        let out = match client.list_buckets().send().await {
+            Ok(out) => out,
+            Err(e) => {
+                // A token scoped to one bucket can't ListBuckets; show the
+                // profile's default bucket instead of a dead-end error.
+                let msg = err(e);
+                return match profile.default_bucket.as_deref().map(str::trim) {
+                    Some(b) if !b.is_empty() && msg.contains("AccessDenied") => {
+                        Ok(vec![b.to_string()])
+                    }
+                    _ => Err(msg),
+                };
+            }
+        };
         let mut names: Vec<String> = out
             .buckets()
             .iter()
@@ -438,22 +553,14 @@ impl R2 {
         })
     }
 
-    /// Small images only — a preview click must not pull a 2 GB file.
-    pub async fn read_image(
+    /// Downloads an image, unless it is over the size cap.
+    async fn fetch_image(
         &self,
-        profile_id: &str,
+        client: &Client,
         bucket: &str,
         key: &str,
-        max_bytes: i64,
-    ) -> Result<String, String> {
-        let (_, client) = self.conn(profile_id)?;
-        let info = self.head_object(profile_id, bucket, key).await?;
-        if info.size > max_bytes {
-            return Err(format!(
-                "image is {} — over the {} preview cap, download it instead",
-                info.size, max_bytes
-            ));
-        }
+        cap: i64,
+    ) -> Result<Vec<u8>, String> {
         let out = client
             .get_object()
             .bucket(bucket)
@@ -461,16 +568,76 @@ impl R2 {
             .send()
             .await
             .map_err(err)?;
-        let content_type = out
-            .content_type()
-            .unwrap_or("application/octet-stream")
-            .to_string();
-        let bytes = out.body.collect().await.map_err(err)?.into_bytes();
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        Ok(format!("data:{content_type};base64,{b64}"))
+        let size = out.content_length().unwrap_or_default();
+        if size > cap {
+            return Err(format!(
+                "too large to preview ({} MB) — download it instead",
+                size / 1_000_000
+            ));
+        }
+        Ok(out.body.collect().await.map_err(err)?.into_bytes().to_vec())
+    }
+
+    /// Image for the preview pane.
+    pub async fn read_image(
+        &self,
+        profile_id: &str,
+        bucket: &str,
+        key: &str,
+    ) -> Result<String, String> {
+        let (_, client) = self.conn(profile_id)?;
+        let bytes = self.fetch_image(&client, bucket, key, PREVIEW_CAP).await?;
+        let name = key.to_string();
+        tokio::task::spawn_blocking(move || images::preview(bytes, &name).map(|p| p.data_url()))
+            .await
+            .map_err(err)?
+    }
+
+    /// Thumbnail for the gallery, from the cache if possible.
+    pub async fn read_thumb(
+        &self,
+        profile_id: &str,
+        bucket: &str,
+        key: &str,
+        etag: &str,
+    ) -> Result<String, String> {
+        let (profile, client) = self.conn(profile_id)?;
+        let id = format!("{}|{bucket}|{key}|{etag}", endpoint_for(&profile));
+        if !etag.is_empty() {
+            if let Some(hit) = images::cached(&id, key) {
+                return Ok(hit.data_url());
+            }
+        }
+        let _slot = self.image_jobs.acquire().await.map_err(err)?;
+        let bytes = self
+            .fetch_image(&client, bucket, key, images::THUMB_SOURCE_CAP)
+            .await?;
+        let name = key.to_string();
+        let keep = !etag.is_empty();
+        tokio::task::spawn_blocking(move || {
+            let picture = images::thumbnail(bytes, &name)?;
+            if keep {
+                images::remember(&id, &picture);
+            }
+            Ok(picture.data_url())
+        })
+        .await
+        .map_err(err)?
     }
 
     pub async fn test_connection(&self, profile_id: &str) -> Result<String, String> {
+        // Tokens scoped to one bucket can't ListBuckets; probe the default bucket instead.
+        let (profile, client) = self.conn(profile_id)?;
+        if let Some(bucket) = profile.default_bucket.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+            client
+                .list_objects_v2()
+                .bucket(bucket)
+                .max_keys(1)
+                .send()
+                .await
+                .map_err(err)?;
+            return Ok(format!("OK — bucket '{bucket}' is reachable"));
+        }
         let buckets = self.list_buckets(profile_id).await?;
         Ok(format!("OK — {} buckets", buckets.len()))
     }
@@ -568,6 +735,30 @@ impl R2 {
 
         truncated = true;
         Ok(SearchResult { files, truncated, scanned })
+    }
+
+    /// All files inside a folder and its sub-folders.
+    pub async fn list_tree(
+        &self,
+        profile_id: &str,
+        bucket: &str,
+        prefix: &str,
+    ) -> Result<Vec<String>, String> {
+        let (_, client) = self.conn(profile_id)?;
+        let mut keys = Vec::new();
+        let mut pages =
+            client.list_objects_v2().bucket(bucket).prefix(prefix).into_paginator().send();
+        while let Some(page) = pages.next().await {
+            let page = page.map_err(err)?;
+            keys.extend(
+                page.contents()
+                    .iter()
+                    .filter_map(|object| object.key())
+                    .filter(|key| !key.ends_with('/'))
+                    .map(str::to_string),
+            );
+        }
+        Ok(keys)
     }
 
     pub async fn folder_stats(
@@ -694,59 +885,6 @@ impl R2 {
         Ok(())
     }
 
-    pub async fn copy_prefix(
-        &self,
-        profile_id: &str,
-        bucket: &str,
-        from_prefix: &str,
-        to_prefix: &str,
-        replace: bool,
-    ) -> Result<i64, String> {
-        let (_, client) = self.write_conn(profile_id)?;
-        let mut token: Option<String> = None;
-        let mut copied = 0i64;
-
-        loop {
-            let out = client
-                .list_objects_v2()
-                .bucket(bucket)
-                .prefix(from_prefix)
-                .set_continuation_token(token)
-                .max_keys(MAX_KEYS)
-                .send()
-                .await
-                .map_err(err)?;
-
-            for object in out.contents() {
-                let Some(key) = object.key() else { continue };
-                let suffix = key.strip_prefix(from_prefix).unwrap_or(key);
-                let to_key = format!("{to_prefix}{suffix}");
-                if !replace && Self::exists(&client, bucket, &to_key).await? {
-                    return Err(format!("{to_key} already exists — pass replace to overwrite"));
-                }
-                client
-                    .copy_object()
-                    .bucket(bucket)
-                    .key(&to_key)
-                    .copy_source(encode_copy_source(bucket, key))
-                    .send()
-                    .await
-                    .map_err(err)?;
-                copied += 1;
-            }
-
-            if !out.is_truncated().unwrap_or(false) {
-                break;
-            }
-            token = out.next_continuation_token().map(str::to_string);
-            if token.is_none() {
-                break;
-            }
-        }
-
-        Ok(copied)
-    }
-
     pub async fn create_folder(
         &self,
         profile_id: &str,
@@ -785,135 +923,27 @@ impl R2 {
         path: &str,
         transfer_id: &str,
         replace: bool,
-    ) -> Result<(), String> {
+    ) -> Result<UploadOutcome, String> {
         let (_, client) = self.write_conn(profile_id)?;
-        if !replace && Self::exists(&client, bucket, key).await? {
-            return Err(format!("{key} already exists — pass replace to overwrite"));
-        }
-
         self.clear_cancel(transfer_id);
-        let total = std::fs::metadata(path).map(|m| m.len()).unwrap_or_default();
+        let total = std::fs::metadata(path)
+            .map_err(|e| format!("cannot read {path}: {e}"))?
+            .len();
         self.emit(app, transfer_id, 0, total as i64);
 
-        if total <= PART_SIZE {
-            let body = ByteStream::from_path(path)
-                .await
-                .map_err(|e| format!("cannot read {path}: {e}"))?;
-            client
-                .put_object()
-                .bucket(bucket)
-                .key(key)
-                .body(body)
-                .send()
-                .await
-                .map_err(err)?;
-            self.emit(app, transfer_id, total as i64, total as i64);
-            return Ok(());
+        if !replace {
+            if let Some(remote) = Self::head(&client, bucket, key).await? {
+                return Ok(if already_uploaded(path, total, &remote).await? {
+                    UploadOutcome::Skipped
+                } else {
+                    UploadOutcome::Conflict
+                });
+            }
         }
 
-        self.upload_multipart(app, &client, bucket, key, path, transfer_id, total)
-            .await
-    }
-
-    /// Uploads in `PART_SIZE` chunks, emitting real byte progress after each part.
-    /// Only one part is in memory at a time.
-    async fn upload_multipart(
-        &self,
-        app: Option<&AppHandle>,
-        client: &Client,
-        bucket: &str,
-        key: &str,
-        path: &str,
-        transfer_id: &str,
-        total: u64,
-    ) -> Result<(), String> {
-        let created = client
-            .create_multipart_upload()
-            .bucket(bucket)
-            .key(key)
-            .send()
-            .await
-            .map_err(err)?;
-        let upload_id = created.upload_id().unwrap_or_default().to_string();
-
-        let mut file = tokio::fs::File::open(path)
-            .await
-            .map_err(|e| format!("cannot read {path}: {e}"))?;
-        let mut parts = Vec::new();
-        let mut buffer = vec![0u8; PART_SIZE as usize];
-        let mut transferred = 0u64;
-        let mut number = 1i32;
-
-        loop {
-            let read = match read_chunk(&mut file, &mut buffer).await {
-                Ok(read) => read,
-                Err(e) => return self.abort_multipart(client, bucket, key, &upload_id, e).await,
-            };
-            if read == 0 {
-                break;
-            }
-            if self.is_canceled(transfer_id) {
-                return self
-                    .abort_multipart(client, bucket, key, &upload_id, "upload canceled".into())
-                    .await;
-            }
-
-            let part = match client
-                .upload_part()
-                .bucket(bucket)
-                .key(key)
-                .upload_id(&upload_id)
-                .part_number(number)
-                .body(ByteStream::from(buffer[..read].to_vec()))
-                .send()
-                .await
-            {
-                Ok(part) => part,
-                Err(e) => return self.abort_multipart(client, bucket, key, &upload_id, err(e)).await,
-            };
-            parts.push(
-                CompletedPart::builder()
-                    .part_number(number)
-                    .set_e_tag(part.e_tag().map(str::to_string))
-                    .build(),
-            );
-
-            transferred += read as u64;
-            number += 1;
-            self.emit(app, transfer_id, transferred as i64, total as i64);
-        }
-
-        client
-            .complete_multipart_upload()
-            .bucket(bucket)
-            .key(key)
-            .upload_id(&upload_id)
-            .multipart_upload(CompletedMultipartUpload::builder().set_parts(Some(parts)).build())
-            .send()
-            .await
-            .map_err(err)?;
+        Job { client: &client, bucket, key, path, total, app, transfer_id }.run(self).await?;
         self.emit(app, transfer_id, total as i64, total as i64);
-        Ok(())
-    }
-
-    /// Aborts a partial multipart upload so R2 does not keep paying for orphaned
-    /// parts. Best effort: the caller's real error is the one reported.
-    async fn abort_multipart(
-        &self,
-        client: &Client,
-        bucket: &str,
-        key: &str,
-        upload_id: &str,
-        error: String,
-    ) -> Result<(), String> {
-        let _ = client
-            .abort_multipart_upload()
-            .bucket(bucket)
-            .key(key)
-            .upload_id(upload_id)
-            .send()
-            .await;
-        Err(error)
+        Ok(UploadOutcome::Uploaded)
     }
 
     /// Streams to disk in chunks so a multi-GB download never lands in memory,
@@ -954,6 +984,8 @@ impl R2 {
         self.emit(app, transfer_id, 0, total);
 
         let mut written = 0i64;
+        let mut shown = Instant::now();
+
         loop {
             let Some(chunk) = out.body.next().await else { break };
             let chunk = chunk.map_err(err)?;
@@ -967,23 +999,30 @@ impl R2 {
                 .await
                 .map_err(|e| format!("write {dest_path}: {e}"))?;
             written += chunk.len() as i64;
-            self.emit(app, transfer_id, written, total);
+            if shown.elapsed() >= REPORT_EVERY {
+                shown = Instant::now();
+                self.emit(app, transfer_id, written, total);
+            }
         }
 
         file.flush().await.map_err(err)?;
+        self.emit(app, transfer_id, written, total);
         self.clear_cancel(transfer_id);
         Ok(())
     }
 }
 
 /// Fills `buffer` up to its length; a short read only happens at end of file.
-async fn read_chunk(file: &mut tokio::fs::File, buffer: &mut [u8]) -> Result<usize, String> {
+pub async fn read_chunk(
+    file: &mut (impl AsyncRead + Unpin),
+    buffer: &mut [u8],
+) -> Result<usize, String> {
     let mut filled = 0;
     while filled < buffer.len() {
         let read = file
             .read(&mut buffer[filled..])
             .await
-            .map_err(|e| format!("upload read failed: {e}"))?;
+            .map_err(|e| format!("read failed: {e}"))?;
         if read == 0 {
             break;
         }
@@ -1116,7 +1155,7 @@ mod tests {
         // The preview/gallery path: a capped GetObject turned into a data URL.
         if let Some(image) = hits.files.first() {
             let url = r2
-                .read_image(&profile_id, &bucket, &image.key, 4_000_000)
+                .read_image(&profile_id, &bucket, &image.key)
                 .await
                 .expect("read_image");
             assert!(url.starts_with("data:image/"), "unexpected data URL: {}", &url[..30.min(url.len())]);

@@ -31,6 +31,8 @@ export interface MenuItem {
   label: string;
   disabled?: boolean;
   danger?: boolean;
+  hint?: string;
+  divider?: boolean;
 }
 
 /** Fixed row height drives both the CSS and the virtual-window math. */
@@ -115,6 +117,57 @@ export function basename(path: string): string {
   return i < 0 ? path : path.slice(i + 1);
 }
 
+// Reuses folders that already exist, even if upper/lower case differs.
+export async function matchFolders(
+  base: string,
+  rels: string[],
+  foldersIn: (prefix: string) => Promise<string[]>,
+): Promise<Map<string, string>> {
+  const listed = new Map<string, Promise<string[]>>();
+  const resolved = new Map<string, { prefix: string; exists: boolean }>([["", { prefix: base, exists: true }]]);
+  const resolve = async (dir: string): Promise<{ prefix: string; exists: boolean }> => {
+    const known = resolved.get(dir);
+    if (known) return known;
+    const cut = dir.lastIndexOf("/");
+    const name = dir.slice(cut + 1);
+    const parent = await resolve(cut < 0 ? "" : dir.slice(0, cut));
+    let match: string | undefined;
+    if (parent.exists) {
+      let names = listed.get(parent.prefix);
+      if (!names) {
+        names = foldersIn(parent.prefix);
+        listed.set(parent.prefix, names);
+      }
+      const found = await names;
+      match = found.includes(name)
+        ? name
+        : found.find((other) => other.toLowerCase() === name.toLowerCase());
+    }
+    const entry = { prefix: `${parent.prefix}${match ?? name}/`, exists: match !== undefined };
+    resolved.set(dir, entry);
+    return entry;
+  };
+  const out = new Map<string, string>();
+  for (const rel of rels) {
+    const cut = rel.lastIndexOf("/");
+    const dir = cut < 0 ? "" : rel.slice(0, cut);
+    if (!out.has(dir)) out.set(dir, (await resolve(dir)).prefix);
+  }
+  return out;
+}
+
+// Public link to a file.
+export function cdnUrl(base: string, key: string): string {
+  return `${base.trim().replace(/\/+$/, "")}/${key.split("/").map(encodeURIComponent).join("/")}`;
+}
+
+// Cleans up a typed CDN address.
+export function normalizeBase(raw: string): string | null {
+  const text = raw.trim().replace(/\/+$/, "");
+  if (!text) return null;
+  return /^https?:\/\//i.test(text) ? text : `https://${text}`;
+}
+
 const UNITS = ["B", "KB", "MB", "GB", "TB", "PB"];
 
 export function formatBytes(bytes: number): string {
@@ -145,7 +198,9 @@ export function formatDate(iso: string): string {
 
 export type PreviewKind = "text" | "image" | "none";
 
-const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif", "svg"]);
+const IMAGE_EXT = new Set([
+  "png", "jpg", "jpeg", "jfif", "gif", "webp", "bmp", "ico", "avif", "svg", "tga", "dds", "tif", "tiff",
+]);
 const TEXT_EXT = new Set([
   "txt", "md", "markdown", "json", "jsonc", "xml", "yml", "yaml", "toml", "ini", "cfg", "conf",
   "csv", "tsv", "log", "html", "htm", "css", "scss", "js", "mjs", "cjs", "ts", "tsx", "jsx",
@@ -176,6 +231,11 @@ const TYPE_NAMES: Record<string, string> = {
   bmp: "Bitmap image",
   svg: "SVG image",
   ico: "Icon",
+  jfif: "JPEG image",
+  tga: "TGA image",
+  dds: "DDS texture",
+  tif: "TIFF image",
+  tiff: "TIFF image",
   pdf: "PDF document",
   csv: "CSV file",
   tsv: "TSV file",
@@ -233,4 +293,36 @@ const TYPE_NAMES: Record<string, string> = {
 export function typeLabel(name: string, kind: Row["kind"] = "file"): string {
   if (kind === "folder") return "Folder";
   return TYPE_NAMES[extensionOf(name)] ?? (extensionOf(name) ? `${extensionOf(name).toUpperCase()} file` : "File");
+}
+
+// Names Windows does not allow.
+const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?=\.|$)/i;
+
+// Makes a name safe to save on Windows.
+export function localName(name: string): string {
+  return (
+    name
+      .replace(/[<>:"\\|?*\u0000-\u001f]/g, "_")
+      .replace(/[. ]+$/, (end) => "_".repeat(end.length))
+      .replace(RESERVED, "_$&") || "_"
+  );
+}
+
+// Paths for downloaded files, so no two files share one.
+export function localPaths(keys: string[]): string[] {
+  const wanted = keys.map((key) => key.split("/").map(localName));
+  const taken = new Set<string>();
+  for (const parts of wanted) {
+    for (let i = 1; i < parts.length; i++) taken.add(parts.slice(0, i).join("/").toLowerCase());
+  }
+  return wanted.map((parts) => {
+    const full = parts.join("/");
+    const name = parts[parts.length - 1];
+    const dot = name.lastIndexOf(".");
+    const cut = dot > 0 ? full.length - name.length + dot : full.length;
+    let path = full;
+    for (let n = 2; taken.has(path.toLowerCase()); n++) path = `${full.slice(0, cut)} (${n})${full.slice(cut)}`;
+    taken.add(path.toLowerCase());
+    return path;
+  });
 }
